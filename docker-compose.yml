@@ -1,0 +1,182 @@
+# version: "3.9"
+
+services:
+  # ── Infrastructure ─────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rag_platform
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    environment:
+      QDRANT__SERVICE__HTTP_PORT: 6333
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ── API Server ─────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/rag_platform
+      REDIS_URL: redis://redis:6379
+      QDRANT_URL: http://qdrant:6333
+      EMBEDDING_SERVICE_URL: http://embedding:8001
+      RERANKER_SERVICE_URL: http://reranker:8002
+      TRANSLATION_SERVICE_URL: http://translation:8003
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    command: >
+      sh -c "alembic upgrade head && gunicorn app.main:app
+             -w 4 -k uvicorn.workers.UvicornWorker
+             --bind 0.0.0.0:8000 --timeout 120"
+
+  # ── Background Workers ─────────────────────────────────────────────────────
+  ingest-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/rag_platform
+      REDIS_URL: redis://redis:6379
+      QDRANT_URL: http://qdrant:6333
+      EMBEDDING_SERVICE_URL: http://embedding:8001
+    depends_on:
+      - api
+    command: python -m app.workers.ingest_worker
+
+  billing-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/rag_platform
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - api
+    command: python -m app.workers.billing_worker
+
+  polling-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/rag_platform
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - api
+    command: python -m app.workers.polling_worker
+
+  # ── ML Services (stubs — replace with real GPU-hosted services) ────────────
+  embedding:
+    image: python:3.11-slim
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./services/embedding_server.py:/app/server.py
+    command: >
+      sh -c "pip install -q fastapi uvicorn sentence-transformers numpy &&
+             python /app/server.py"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/embed", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{\"texts\":[\"test\"]}"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 120s
+
+  reranker:
+    image: python:3.11-slim
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./services/reranker_server.py:/app/server.py
+    command: >
+      sh -c "pip install -q fastapi uvicorn sentence-transformers &&
+             python /app/server.py"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/rerank", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{\"pairs\":[[\"q\",\"a\"]]}"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 180s
+
+  translation:
+    image: python:3.11-slim
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    volumes:
+      - ./services/translation_server.py:/app/server.py
+    command: >
+      sh -c "pip install -q fastapi uvicorn transformers sentencepiece torch &&
+             python /app/server.py"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 180s
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
