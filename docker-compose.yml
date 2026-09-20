@@ -1,7 +1,9 @@
 # version: "3.9"
 
 services:
-  # ── Infrastructure ─────────────────────────────────────────────────────────
+
+  # ── Infrastructure ────────────────────────────────────────────────────────────
+
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -12,12 +14,12 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "5433:5433"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rag_platform"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -29,27 +31,257 @@ services:
       - "6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
+      interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
 
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.9.2
     restart: unless-stopped
     volumes:
       - qdrant_data:/qdrant/storage
     ports:
       - "6333:6333"
-      - "6334:6334"
-    environment:
-      QDRANT__SERVICE__HTTP_PORT: 6333
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
-      interval: 15s
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333 && echo -e 'GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q 'HTTP/1.1 200' <&3"]
+      interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
+      start_period: 10s
 
-  # ── API Server ─────────────────────────────────────────────────────────────
+  # ── pgAdmin — browse your database in a UI ───────────────────────────────────
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@local.dev
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── ML Services ───────────────────────────────────────────────────────────────
+  # These download models on first run — expect 5-20 minutes on first start.
+  # Models are cached in Docker volumes so subsequent starts are instant.
+
+  embedding:
+    image: python:3.11-slim
+    restart: unless-stopped
+    volumes:
+      - embedding_cache:/root/.cache
+    ports:
+      - "8001:8001"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        pip install --quiet --no-cache-dir fastapi uvicorn[standard] sentence-transformers
+
+        python - <<'PY'
+        import uvicorn
+        from fastapi import FastAPI
+        from sentence_transformers import SentenceTransformer
+
+        app = FastAPI()
+
+        print("Loading bge-m3 model...")
+        model = SentenceTransformer("BAAI/bge-m3")
+        print("Model loaded.")
+
+        @app.get("/health")
+        def health():
+            return {"status": "ok"}
+
+        @app.post("/embed")
+        async def embed(body: dict):
+            texts = body.get("texts", [])
+            vecs = model.encode(
+                texts,
+                normalize_embeddings=True
+            ).tolist()
+            return {"embeddings": vecs}
+
+        uvicorn.run(app, host="0.0.0.0", port=8001)
+        PY
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s  # 5 min — model download + load time
+
+  reranker:
+    image: python:3.11-slim
+    restart: unless-stopped
+    volumes:
+      - reranker_cache:/root/.cache
+    ports:
+      - "8002:8002"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+
+        pip install --quiet --no-cache-dir \
+          fastapi \
+          "uvicorn[standard]" \
+          sentence-transformers
+
+        cat > /tmp/reranker_server.py <<'PY'
+        import uvicorn
+        from fastapi import FastAPI
+        from sentence_transformers import CrossEncoder
+
+        app = FastAPI()
+
+        print("Loading reranker model...")
+        model = CrossEncoder("mixedbread-ai/mxbai-rerank-large-v1")
+        print("Reranker loaded.")
+
+        @app.get("/health")
+        def health():
+            return {"status": "ok"}
+
+        @app.post("/rerank")
+        async def rerank(body: dict):
+            pairs = body.get("pairs", [])
+
+            scores = model.predict(pairs).tolist()
+
+            return {
+                "scores": scores
+            }
+
+        if __name__ == "__main__":
+            uvicorn.run(
+                app,
+                host="0.0.0.0",
+                port=8002
+            )
+        PY
+
+        python /tmp/reranker_server.py
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+
+  translation:
+    image: python:3.11-slim
+    restart: unless-stopped
+    volumes:
+      - translation_cache:/root/.cache
+    ports:
+      - "8003:8003"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+
+        pip install --quiet --no-cache-dir \
+          fastapi \
+          "uvicorn[standard]" \
+          transformers \
+          sentencepiece
+
+        pip install --quiet --no-cache-dir \
+          torch \
+          --index-url https://download.pytorch.org/whl/cpu
+
+        cat > /tmp/translation_server.py <<'PY'
+        import uvicorn
+        import torch
+
+        from fastapi import FastAPI
+        from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+        app = FastAPI()
+
+        MODEL_NAME = "facebook/nllb-200-distilled-600M"
+
+        print("Loading NLLB-200 translation model...", flush=True)
+
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+
+        model = AutoModelForSeq2SeqLM.from_pretrained(
+            MODEL_NAME
+        )
+
+        model.eval()
+
+        print("Translation model loaded.", flush=True)
+
+        @app.get("/health")
+        def health():
+            return {"status": "ok"}
+
+        @app.post("/translate")
+        async def translate(body: dict):
+            text = body.get("text", "")
+            src = body.get("source_lang", "amh_Ethi")
+            tgt = body.get("target_lang", "eng_Latn")
+
+            if not text:
+                return {"translated_text": ""}
+
+            tokenizer.src_lang = src
+
+            inputs = tokenizer(
+                text,
+                return_tensors="pt",
+                truncation=True,
+                max_length=512
+            )
+
+            forced_bos_token_id = tokenizer.convert_tokens_to_ids(tgt)
+
+            with torch.no_grad():
+                generated_tokens = model.generate(
+                    **inputs,
+                    forced_bos_token_id=forced_bos_token_id,
+                    max_length=512
+                )
+
+            translated_text = tokenizer.batch_decode(
+                generated_tokens,
+                skip_special_tokens=True
+            )[0]
+
+            return {
+                "translated_text": translated_text
+            }
+
+        if __name__ == "__main__":
+            uvicorn.run(
+                app,
+                host="0.0.0.0",
+                port=8003
+            )
+        PY
+
+        echo "Starting translation server..."
+        python -u /tmp/translation_server.py
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 600s
+
+    networks:
+      default: null   # translation model is largest
+
+  # ── API Server ────────────────────────────────────────────────────────────────
+
   api:
     build:
       context: .
@@ -57,12 +289,14 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
+      # Override connection strings to use Docker service names
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/rag_platform
       REDIS_URL: redis://redis:6379
       QDRANT_URL: http://qdrant:6333
       EMBEDDING_SERVICE_URL: http://embedding:8001
       RERANKER_SERVICE_URL: http://reranker:8002
       TRANSLATION_SERVICE_URL: http://translation:8003
+      FASTTEXT_MODEL_PATH: /app/lid.176.bin
     ports:
       - "8000:8000"
     depends_on:
@@ -72,17 +306,17 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    command: >
-      sh -c "alembic upgrade head && gunicorn app.main:app
-             -w 4 -k uvicorn.workers.UvicornWorker
-             --bind 0.0.0.0:8000 --timeout 120"
+    command: sh -c "echo 'Running database migrations...' && alembic upgrade head && echo 'Starting API server...' && gunicorn app.main:app -w 2 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000 --timeout 120 --access-logfile - --error-logfile -"
 
-  # ── Background Workers ─────────────────────────────────────────────────────
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ── Background Workers ────────────────────────────────────────────────────────
+
   ingest-worker:
     build:
       context: .
@@ -94,8 +328,12 @@ services:
       REDIS_URL: redis://redis:6379
       QDRANT_URL: http://qdrant:6333
       EMBEDDING_SERVICE_URL: http://embedding:8001
+      FASTTEXT_MODEL_PATH: /app/lid.176.bin
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+      embedding:
+        condition: service_healthy
     command: python -m app.workers.ingest_worker
 
   billing-worker:
@@ -108,7 +346,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/rag_platform
       REDIS_URL: redis://redis:6379
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     command: python -m app.workers.billing_worker
 
   polling-worker:
@@ -121,62 +360,14 @@ services:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/rag_platform
       REDIS_URL: redis://redis:6379
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     command: python -m app.workers.polling_worker
-
-  # ── ML Services (stubs — replace with real GPU-hosted services) ────────────
-  embedding:
-    image: python:3.11-slim
-    restart: unless-stopped
-    ports:
-      - "8001:8001"
-    volumes:
-      - ./services/embedding_server.py:/app/server.py
-    command: >
-      sh -c "pip install -q fastapi uvicorn sentence-transformers numpy &&
-             python /app/server.py"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/embed", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{\"texts\":[\"test\"]}"]
-      interval: 60s
-      timeout: 30s
-      retries: 3
-      start_period: 120s
-
-  reranker:
-    image: python:3.11-slim
-    restart: unless-stopped
-    ports:
-      - "8002:8002"
-    volumes:
-      - ./services/reranker_server.py:/app/server.py
-    command: >
-      sh -c "pip install -q fastapi uvicorn sentence-transformers &&
-             python /app/server.py"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8002/rerank", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{\"pairs\":[[\"q\",\"a\"]]}"]
-      interval: 60s
-      timeout: 30s
-      retries: 3
-      start_period: 180s
-
-  translation:
-    image: python:3.11-slim
-    restart: unless-stopped
-    ports:
-      - "8003:8003"
-    volumes:
-      - ./services/translation_server.py:/app/server.py
-    command: >
-      sh -c "pip install -q fastapi uvicorn transformers sentencepiece torch &&
-             python /app/server.py"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8003"]
-      interval: 60s
-      timeout: 30s
-      retries: 3
-      start_period: 180s
 
 volumes:
   postgres_data:
   redis_data:
   qdrant_data:
+  embedding_cache:
+  reranker_cache:
+  translation_cache:

@@ -20,6 +20,7 @@ python-docx
 markdown-it-py
 docutils
 fasttext-wheel
+numpy<2
 rank-bm25
 nltk
 boto3
@@ -30,9 +31,10 @@ cryptography
 python-magic
 python-multipart
 sentry-sdk[fastapi]
-mcp
+mcp<2.0.0
 bullmq
 aiofiles
 pillow
 pytesseract
 websockets
+email_validator

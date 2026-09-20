@@ -17,6 +17,8 @@ from app.core.redis_client import get_redis
 from app.core.rag.ingestion import ingest_document
 from app.core.storage.r2 import download_file
 
+from app.config import settings
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ingest_worker")
 
@@ -47,14 +49,24 @@ async def process_ingest_job(job_data: dict):
 
             # Try to get file bytes from Redis temp store first
             redis = await get_redis()
-            file_bytes = await redis.get(f"ingest_payload:{document_id}")
+
+            # IMPORTANT:
+            # Use a completely separate Redis client for binary document payloads.
+            # Do NOT reuse the connection pool from the normal decode_responses=True client.
+            raw_redis = redis.__class__.from_url(
+                settings.REDIS_URL,
+                decode_responses=False,
+            )
+
+            file_bytes = await raw_redis.get(f"ingest_payload:{document_id}")
+
             if file_bytes:
-                if isinstance(file_bytes, str):
-                    file_bytes = file_bytes.encode("latin-1")
-                await redis.delete(f"ingest_payload:{document_id}")
+                await raw_redis.delete(f"ingest_payload:{document_id}")
             else:
                 # Fall back to R2 download
                 file_bytes = await download_file(storage_path)
+
+            await raw_redis.close()
 
             chunk_count = await ingest_document(
                 file_bytes=file_bytes,
