@@ -38,3 +38,4 @@ pillow
 pytesseract
 websockets
 email_validator
+groq

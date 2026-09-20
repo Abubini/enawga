@@ -1,9 +1,9 @@
-"""GPT-4o streaming LLM client via OpenAI API."""
-from openai import AsyncOpenAI
+"""Groq LLM client (free tier) — drop-in replacement for OpenAI."""
+from groq import AsyncGroq
 from typing import AsyncGenerator
 from app.config import settings
 
-client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 
 
 async def stream_answer(
@@ -12,7 +12,7 @@ async def stream_answer(
     chat_history: list[dict],
     detected_lang: str = "en",
 ) -> AsyncGenerator[str, None]:
-    """Stream GPT-4o response as SSE tokens."""
+    """Stream Groq response as SSE tokens."""
     context_text = "\n---\n".join(chunk["text"] for chunk in context_chunks)
 
     system_prompt = (
@@ -28,7 +28,7 @@ async def stream_answer(
     messages.append({"role": "user", "content": user_message})
 
     stream = await client.chat.completions.create(
-        model=settings.OPENAI_MODEL,
+        model=settings.GROQ_MODEL,
         messages=messages,
         stream=True,
     )
@@ -42,7 +42,7 @@ async def stream_answer(
 
 
 async def rewrite_query(query: str, chat_history: list[dict], lang: str = "en") -> str:
-    """Use GPT-4o-mini to rewrite query for better retrieval. Lightweight call."""
+    """Use fast Groq model to rewrite query for better retrieval."""
     try:
         history_context = "\n".join(
             f"{m['role']}: {m['content']}" for m in chat_history[-4:]
@@ -56,22 +56,22 @@ async def rewrite_query(query: str, chat_history: list[dict], lang: str = "en") 
         )
 
         response = await client.chat.completions.create(
-            model=settings.OPENAI_REWRITE_MODEL,
+            model=settings.GROQ_FAST_MODEL,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=200,
-            timeout=1.5,
+            timeout=5,
         )
         rewritten = response.choices[0].message.content.strip()
         return rewritten if rewritten else query
     except Exception:
-        return query  # fallback to original
+        return query
 
 
 async def suggest_affected_doc(changed_files: list[str], indexed_docs: list[str]) -> str:
-    """Use GPT-4o-mini to suggest which doc file likely needs updating."""
+    """Use fast Groq model to suggest which doc file likely needs updating."""
     try:
         response = await client.chat.completions.create(
-            model=settings.OPENAI_REWRITE_MODEL,
+            model=settings.GROQ_FAST_MODEL,
             messages=[{
                 "role": "user",
                 "content": (

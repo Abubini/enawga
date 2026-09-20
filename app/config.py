@@ -30,10 +30,14 @@ class Settings(BaseSettings):
     # Translation service (self-hosted NLLB-200)
     TRANSLATION_SERVICE_URL: str = "http://localhost:8003"
 
-    # OpenAI
-    OPENAI_API_KEY: str = ""
-    OPENAI_MODEL: str = "gpt-4o"
-    OPENAI_REWRITE_MODEL: str = "gpt-4o-mini"
+    # # OpenAI
+    # OPENAI_API_KEY: str = ""
+    # OPENAI_MODEL: str = "gpt-4o"
+    # OPENAI_REWRITE_MODEL: str = "gpt-4o-mini"
+
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_FAST_MODEL: str = "llama-3.1-8b-instant"
 
     # Cloudflare R2
     R2_ENDPOINT_URL: str = ""
