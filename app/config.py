@@ -82,6 +82,9 @@ class Settings(BaseSettings):
         "enterprise_annual": "45000.00",
     }
 
+
+    TRUST_PROXY_HEADERS: bool = False  # set True in production when behind nginx/Cloudflare/a load balancer
+
     class Config:
         env_file = ".env"
         extra = "ignore"

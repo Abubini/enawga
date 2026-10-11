@@ -23,7 +23,52 @@ from app.middleware.rate_limit import check_rate_limit
 from app.workers.jobs import enqueue_ingest
 from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS
 
+
+from datetime import datetime, timezone, timedelta
+from jose import jwt as jose_jwt, JWTError
+from app.core.auth.jwt import decode_access_token
+from app.middleware.rate_limit import check_rate_limit, get_client_ip
+
 router = APIRouter()
+BOT_TOKEN_EXPIRE_HOURS = 12
+# ── Public chat limits (tune for your traffic) ───────────────────────────────
+VISITOR_LIMIT, VISITOR_WINDOW = 40, 600   # per browser/visitor
+IP_LIMIT, IP_WINDOW = 150, 600            # per IP per bot (high: offices & mobile networks share IPs)
+BOT_LIMIT, BOT_WINDOW = 500, 60           # whole-bot burst protection
+
+
+def _create_bot_token(project_id: str) -> str:
+    now = datetime.now(timezone.utc)
+    return jose_jwt.encode(
+        {
+            "sub": project_id,
+            "iat": now,
+            "exp": now + timedelta(hours=BOT_TOKEN_EXPIRE_HOURS),
+            "type": "bot",
+        },
+        settings.SECRET_KEY,
+        algorithm="HS256",
+    )
+
+
+def _bot_token_is_valid(token: str, project_id: str) -> bool:
+    try:
+        payload = jose_jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+    except JWTError:
+        return False
+    return payload.get("type") == "bot" and payload.get("sub") == project_id
+
+
+async def _resolve_bot(db: AsyncSession, identifier: str) -> HostedBot | None:
+    """Find a bot by its public slug (shared link) or by its project/bot id."""
+    bot = await db.scalar(select(HostedBot).where(HostedBot.slug == identifier))
+    if bot:
+        return bot
+    try:
+        uuid.UUID(identifier)
+    except ValueError:
+        return None
+    return await db.scalar(select(HostedBot).where(HostedBot.project_id == identifier))
 
 
 def _slugify(name: str) -> str:
@@ -82,6 +127,24 @@ async def create_bot(
 
     return {"bot_id": bot_id, "public_url": public_url, "slug": slug}
 
+@router.get("/public/{identifier}")
+async def get_public_bot_info(identifier: str, db: AsyncSession = Depends(get_db)):
+    """Public, no-auth info the shared chat page needs (theme, welcome text, password flag)."""
+    bot = await _resolve_bot(db, identifier)
+    if not bot or not bot.is_active:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    project = await db.get(Project, bot.project_id)
+    if not project or project.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    return {
+        "bot_id": bot.project_id,
+        "slug": bot.slug,
+        "name": bot.name,
+        "welcome_message": bot.welcome_message,
+        "theme_color": bot.theme_color,
+        "logo_url": bot.logo_url,
+        "requires_password": bool(bot.password_hash),
+    }
 
 @router.post("/{bot_id}/upload")
 async def upload_bot_doc(
@@ -184,22 +247,34 @@ async def public_bot_chat(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    ip = request.client.host if request.client else "unknown"
-    await check_rate_limit(f"ratelimit:botchat:{ip}:{bot_id}", limit=20, window_seconds=600)
-    await check_rate_limit(f"ratelimit:botlimit:{bot_id}", limit=500, window_seconds=60)
-
-    project = await db.get(Project, bot_id)
-    if not project or project.deleted_at is not None or project.type != "hosted":
-        raise HTTPException(status_code=404, detail="Bot not found")
-
-    bot = await db.scalar(select(HostedBot).where(HostedBot.project_id == bot_id))
+    # bot_id can be the slug from the shared link or the real bot id
+    bot = await _resolve_bot(db, bot_id)
     if not bot or not bot.is_active:
         raise HTTPException(status_code=404, detail="Bot not available")
 
+    project = await db.get(Project, bot.project_id)
+    if not project or project.deleted_at is not None or project.type != "hosted":
+        raise HTTPException(status_code=404, detail="Bot not found")
+
+    ip = get_client_ip(request)
+    visitor = re.sub(r"[^A-Za-z0-9_-]", "", body.session_id)[:64] or "anon"
+    await check_rate_limit(f"ratelimit:botvisitor:{project.id}:{visitor}", VISITOR_LIMIT, VISITOR_WINDOW, what="messages")
+    await check_rate_limit(f"ratelimit:botip:{project.id}:{ip}", IP_LIMIT, IP_WINDOW, what="messages")
+    await check_rate_limit(f"ratelimit:botlimit:{project.id}", BOT_LIMIT, BOT_WINDOW, what="messages")
+
     if bot.password_hash:
-        # Check for bot password token in Authorization header
         auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bot "):
+        allowed = False
+        if auth.startswith("Bot "):
+            allowed = _bot_token_is_valid(auth[4:].strip(), project.id)
+        elif auth.startswith("Bearer "):
+            # the bot's owner (dashboard preview) may skip the password
+            try:
+                payload = decode_access_token(auth[7:].strip())
+                allowed = payload.get("sub") == project.user_id
+            except HTTPException:
+                allowed = False
+        if not allowed:
             raise HTTPException(status_code=401, detail="Bot password required")
 
     history = [{"role": m.role, "content": m.content} for m in body.history]
@@ -214,15 +289,25 @@ async def public_bot_chat(
 
 
 @router.post("/{bot_id}/verify-password")
-async def verify_bot_password(bot_id: str, body: VerifyBotPasswordRequest, db: AsyncSession = Depends(get_db)):
-    bot = await db.scalar(select(HostedBot).where(HostedBot.project_id == bot_id))
-    if not bot or not bot.password_hash:
+async def verify_bot_password(
+    bot_id: str,
+    body: VerifyBotPasswordRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    bot = await _resolve_bot(db, bot_id)
+    if not bot or not bot.is_active:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if not bot.password_hash:
         raise HTTPException(status_code=400, detail="Bot has no password")
-    if not verify_password(body.password, bot.password_hash):
-        raise HTTPException(status_code=401, detail="Incorrect password")
-    token = create_access_token(bot_id, bot_id, "free", True)
-    return {"token": token}
 
+    ip = get_client_ip(request)
+    await check_rate_limit(f"ratelimit:botpw:{ip}:{bot.project_id}", limit=10, window_seconds=600)
+
+    if not verify_password(body.password, bot.password_hash):
+        # 403 on purpose: a 401 would trigger the axios token-refresh/logout logic
+        raise HTTPException(status_code=403, detail="Incorrect password")
+    return {"token": _create_bot_token(bot.project_id)}
 
 @router.get("/{bot_id}/analytics")
 async def get_bot_analytics(

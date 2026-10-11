@@ -159,6 +159,7 @@ class BotResponse(BaseModel):
     theme_color: str
     logo_url: Optional[str]
     is_active: bool
+    has_password: bool = False 
     created_at: datetime
 
     class Config:

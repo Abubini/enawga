@@ -111,6 +111,9 @@ class HostedBot(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     project: Mapped["Project"] = relationship("Project", back_populates="hosted_bot")
+    @property
+    def has_password(self) -> bool:
+        return bool(self.password_hash)
 
 
 class GitHubRepo(Base):
