@@ -32,6 +32,11 @@ async def run_query_pipeline(
 
     translation_used = False
 
+    if not top_chunks:
+        async def _no_context():
+            yield "I could not find any relevant information in the uploaded documents."
+        return _no_context(), {"detected_lang": lang, "top_score": 0.0, "translation_used": False, "top_chunks": []}
+
     # 5. Translation fallback if confidence low
     if top_score < CONFIDENCE_THRESHOLD and lang != "en":
         en_query = await translate_to_english(rewritten, lang)

@@ -68,7 +68,9 @@ services:
   # Models are cached in Docker volumes so subsequent starts are instant.
 
   embedding:
-    image: python:3.11-slim
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
     restart: unless-stopped
     volumes:
       - embedding_cache:/root/.cache
@@ -78,8 +80,6 @@ services:
       - /bin/sh
       - -c
       - |
-        pip install --quiet --no-cache-dir fastapi uvicorn[standard] sentence-transformers
-
         python - <<'PY'
         import uvicorn
         from fastapi import FastAPI
@@ -98,23 +98,22 @@ services:
         @app.post("/embed")
         async def embed(body: dict):
             texts = body.get("texts", [])
-            vecs = model.encode(
-                texts,
-                normalize_embeddings=True
-            ).tolist()
+            vecs = model.encode(texts, normalize_embeddings=True).tolist()
             return {"embeddings": vecs}
 
         uvicorn.run(app, host="0.0.0.0", port=8001)
         PY
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=5)"]
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
       interval: 30s
       timeout: 10s
-      retries: 5
-      start_period: 300s  # 5 min — model download + load time
+      retries: 10
+      start_period: 600s
 
   reranker:
-    image: python:3.11-slim
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
     restart: unless-stopped
     volumes:
       - reranker_cache:/root/.cache
@@ -124,13 +123,6 @@ services:
       - /bin/sh
       - -c
       - |
-        set -e
-
-        pip install --quiet --no-cache-dir \
-          fastapi \
-          "uvicorn[standard]" \
-          sentence-transformers
-
         cat > /tmp/reranker_server.py <<'PY'
         import uvicorn
         from fastapi import FastAPI
@@ -149,29 +141,20 @@ services:
         @app.post("/rerank")
         async def rerank(body: dict):
             pairs = body.get("pairs", [])
-
             scores = model.predict(pairs).tolist()
-
-            return {
-                "scores": scores
-            }
+            return {"scores": scores}
 
         if __name__ == "__main__":
-            uvicorn.run(
-                app,
-                host="0.0.0.0",
-                port=8002
-            )
+            uvicorn.run(app, host="0.0.0.0", port=8002)
         PY
-
         python /tmp/reranker_server.py
-
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health', timeout=5)"]
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
       interval: 30s
       timeout: 10s
-      retries: 5
-      start_period: 300s
+      retries: 10
+      start_period: 600s
+
 
   translation:
     image: python:3.11-slim
@@ -180,6 +163,8 @@ services:
       - translation_cache:/root/.cache
     ports:
       - "8003:8003"
+    environment:
+      - HF_TOKEN==${HF_TOKEN}
     entrypoint:
       - /bin/sh
       - -c
