@@ -29,6 +29,8 @@ from jose import jwt as jose_jwt, JWTError
 from app.core.auth.jwt import decode_access_token
 from app.middleware.rate_limit import check_rate_limit, get_client_ip
 
+from app.core.rag.sse import sse_response
+
 router = APIRouter()
 BOT_TOKEN_EXPIRE_HOURS = 12
 # ── Public chat limits (tune for your traffic) ───────────────────────────────
@@ -278,14 +280,11 @@ async def public_bot_chat(
             raise HTTPException(status_code=401, detail="Bot password required")
 
     history = [{"role": m.role, "content": m.content} for m in body.history]
-    stream, metadata = await run_query_pipeline(project.namespace_id, body.message, history)
-
-    async def event_stream():
-        async for token in stream:
-            yield f"data: {token}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    stream, metadata = await run_query_pipeline(
+        project.namespace_id, body.message, history,
+        session_id=body.session_id, user_id=project.user_id,   # usage is billed to the bot's owner
+    )
+    return sse_response(stream)
 
 
 @router.post("/{bot_id}/verify-password")
@@ -320,7 +319,9 @@ async def get_bot_analytics(
         raise HTTPException(status_code=404, detail="Bot not found")
 
     total_messages = await db.scalar(
-        select(func.count(ChatLog.id)).where(ChatLog.namespace_id == project.namespace_id)
+        select(func.count(ChatLog.id)).where(
+            ChatLog.namespace_id == project.namespace_id, ChatLog.role == "user"
+        )
     )
     avg_score = await db.scalar(
         select(func.avg(ChatLog.retrieval_score)).where(

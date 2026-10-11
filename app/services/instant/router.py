@@ -17,10 +17,24 @@ from app.middleware.rate_limit import rate_limit_by_ip
 from app.workers.jobs import enqueue_ingest, enqueue_cleanup
 from app.config import PLAN_LIMITS, ALLOWED_EXTENSIONS
 
+from app.core.auth.jwt import decode_access_token
+from app.core.rag.sse import sse_response
+from app.middleware.rate_limit import rate_limit_by_ip, check_rate_limit, get_client_ip
+
 router = APIRouter()
 
 SESSION_TTL = 7200  # 2 hours
 MAX_FILE_SIZE = PLAN_LIMITS["free"]["file_size_mb"] * 1024 * 1024
+
+def _optional_user_id(request: Request) -> str | None:
+    """If a logged-in user starts an instant session, remember who, so usage shows on their dashboard."""
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    try:
+        return decode_access_token(auth[7:].strip()).get("sub")
+    except HTTPException:
+        return None
 
 
 @router.post("/upload")
@@ -46,6 +60,7 @@ async def upload_files(
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext}")
 
+    user_id = _optional_user_id(request)
     session_id = str(uuid.uuid4())
     namespace_id = f"instant-{session_id}"
 
@@ -84,6 +99,7 @@ async def upload_files(
             "namespace_id": namespace_id,
             "project_id": project.id,
             "document_id": doc.id,
+            "user_id": user_id, 
             "created_at": datetime.now(timezone.utc).isoformat(),
         }),
         ex=SESSION_TTL,
@@ -126,28 +142,34 @@ async def get_session_status(session_id: str, db: AsyncSession = Depends(get_db)
     }
 
 
+# ── Chat limits (tune as needed) ─────────────────────────────────────────────
+BURST_LIMIT, BURST_WINDOW = 8, 30          # a human can't realistically type faster than this
+SESSION_LIMIT, SESSION_WINDOW = 60, 600    # sustained use per session
+IP_LIMIT, IP_WINDOW = 200, 3600            # per IP per hour (high enough for offices / shared mobile IPs)
+
+
 @router.post("/chat")
-async def instant_chat(body: InstantChatRequest):
+async def instant_chat(body: InstantChatRequest, request: Request):
     redis = await get_redis()
     session_data = await redis.get(f"session:{body.session_id}")
     if not session_data:
         raise HTTPException(status_code=404, detail="Session not found or expired")
 
-    # Extend TTL on active chat
+    sid = body.session_id
+    await check_rate_limit(f"ratelimit:instant:burst:{sid}", BURST_LIMIT, BURST_WINDOW, what="messages")
+    await check_rate_limit(f"ratelimit:instant:session:{sid}", SESSION_LIMIT, SESSION_WINDOW, what="messages")
+    await check_rate_limit(f"ratelimit:instant:ip:{get_client_ip(request)}", IP_LIMIT, IP_WINDOW, what="messages")
+
+    # Extend TTL on active chat (only after the limits passed, so spam can't keep a session alive)
     await redis.expire(f"session:{body.session_id}", SESSION_TTL)
 
     data = json.loads(session_data)
-    namespace_id = data["namespace_id"]
-
     history = [{"role": m.role, "content": m.content} for m in body.history]
-    stream, metadata = await run_query_pipeline(namespace_id, body.message, history)
-
-    async def event_stream():
-        async for token in stream:
-            yield f"data: {token}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    stream, metadata = await run_query_pipeline(
+        data["namespace_id"], body.message, history,
+        session_id=body.session_id, user_id=data.get("user_id"),
+    )
+    return sse_response(stream)
 
 
 @router.delete("/session/{session_id}", status_code=204)

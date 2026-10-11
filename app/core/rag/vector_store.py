@@ -5,6 +5,7 @@ from qdrant_client.models import (
     Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue
 )
 from app.config import settings
+from app.core.rag.cache import bump_namespace_version
 
 _client: AsyncQdrantClient | None = None
 
@@ -35,6 +36,7 @@ async def delete_collection(namespace_id: str) -> None:
         await client.delete_collection(namespace_id)
     except Exception:
         pass
+    await bump_namespace_version(namespace_id) 
 
 
 async def upsert_chunks(namespace_id: str, chunks: list[dict], embeddings: list[list[float]]) -> list[str]:
@@ -62,6 +64,7 @@ async def upsert_chunks(namespace_id: str, chunks: list[dict], embeddings: list[
         ))
     if points:
         await client.upsert(collection_name=namespace_id, points=points)
+        await bump_namespace_version(namespace_id)
     return point_ids
 
 
@@ -94,6 +97,7 @@ async def delete_points(namespace_id: str, point_ids: list[str]) -> None:
     client = get_qdrant_client()
     if point_ids:
         await client.delete(collection_name=namespace_id, points_selector=point_ids)
+        await bump_namespace_version(namespace_id)
 
 
 async def get_collection_info(namespace_id: str) -> dict:

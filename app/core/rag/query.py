@@ -1,63 +1,173 @@
-"""Orchestrates the full RAG query pipeline: rewrite → retrieve → rerank → translate → generate."""
+"""Orchestrates the RAG query pipeline: cache → rewrite → retrieve → rerank → translate → generate → record."""
 import asyncio
+import logging
 from typing import AsyncGenerator
-from app.core.rag.llm import rewrite_query, stream_answer
+
+from fastapi import HTTPException
+
+from app.core.rag.llm import rewrite_query_checked, stream_answer
 from app.core.rag.language import detect_language
 from app.core.rag.retrieval import hybrid_retrieve
 from app.core.rag.reranker import rerank, get_top_score, CONFIDENCE_THRESHOLD
 from app.core.rag.translator import translate_to_english
+from app.core.rag.cache import get_cached_answer, set_cached_answer, is_conversation_dependent
+from app.core.usage import record_chat_turn
+
+logger = logging.getLogger(__name__)
+
+MAX_MESSAGE_CHARS = 2000
+HISTORY_MAX_MESSAGES = 16   # last 8 exchanges are sent to the model
+HISTORY_MAX_CHARS = 1200    # per message (long answers keep their beginning)
+NO_DOCS_MESSAGE = "I could not find any relevant information in the uploaded documents."
+
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def _clean_history(chat_history: list[dict]) -> list[dict]:
+    cleaned = []
+    for m in chat_history or []:
+        content = (m.get("content") or "").strip()
+        if m.get("role") in ("user", "assistant") and content:
+            cleaned.append({"role": m["role"], "content": content[:HISTORY_MAX_CHARS]})
+    return cleaned[-HISTORY_MAX_MESSAGES:]
+
+
+async def _replay(text: str, size: int = 24) -> AsyncGenerator[str, None]:
+    """Stream a cached answer quickly but still with a smooth typing feel."""
+    for i in range(0, len(text), size):
+        yield text[i:i + size]
+        await asyncio.sleep(0.008)
+
+
+async def _canned(text: str) -> AsyncGenerator[str, None]:
+    yield text
+
+
+async def _finalize(ctx: dict, answer: str, completed: bool) -> None:
+    tokens = 0 if ctx["cached"] else ctx["usage"].get("tokens", 0)
+    await record_chat_turn(
+        session_id=ctx["session_id"],
+        namespace_id=ctx["namespace_id"],
+        question=ctx["question"],
+        answer=answer,
+        detected_language=ctx["lang"],
+        retrieval_score=ctx["score"],
+        tokens_used=tokens,
+        translation_used=ctx["translation_used"],
+        user_id=ctx["user_id"],
+    )
+    if completed and ctx["cacheable"] and not ctx["cached"]:
+        await set_cached_answer(ctx["namespace_id"], ctx["cache_text"], answer, score=ctx["score"])
+
+
+async def _tracked(inner: AsyncGenerator[str, None], ctx: dict) -> AsyncGenerator[str, None]:
+    """Pass tokens through untouched; when finished (or the client leaves) record usage + fill the cache."""
+    parts: list[str] = []
+    completed = False
+    try:
+        async for token in inner:
+            parts.append(token)
+            yield token
+        completed = True
+    finally:
+        answer = "".join(parts)
+        if answer:
+            _spawn(_finalize(ctx, answer, completed))  # background: never delays the end of the stream
 
 
 async def run_query_pipeline(
     namespace_id: str,
     user_message: str,
     chat_history: list[dict],
+    *,
+    session_id: str | None = None,
+    user_id: str | None = None,
 ) -> tuple[AsyncGenerator[str, None], dict]:
-    """
-    Full query pipeline. Returns (stream_generator, metadata_dict).
-    metadata contains: detected_lang, top_score, translation_used, tokens_used
-    """
-    # 1. Language detection
+    """Returns (stream_generator, metadata). Pass session_id/user_id to log analytics and bill usage."""
+    user_message = (user_message or "").strip()
+    if not user_message:
+        raise HTTPException(status_code=400, detail="Message is empty.")
+    if len(user_message) > MAX_MESSAGE_CHARS:
+        raise HTTPException(status_code=400, detail=f"Message is too long (max {MAX_MESSAGE_CHARS} characters).")
+
+    history = _clean_history(chat_history)
+
+    # Language: short follow-ups like "why?" are unreliable, so reuse the language of the previous user message
     lang, lang_conf = detect_language(user_message)
+    if history and lang_conf < 0.6:
+        previous_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), None)
+        if previous_user:
+            lang, _ = detect_language(previous_user)
 
-    # 2. Query rewriting (lightweight, non-blocking)
-    rewritten = await rewrite_query(user_message, chat_history, lang=lang)
+    usage = {"tokens": 0}
+    ctx = {
+        "namespace_id": namespace_id, "session_id": session_id, "user_id": user_id,
+        "question": user_message, "lang": lang, "usage": usage, "score": None,
+        "translation_used": False, "cached": False, "cacheable": False, "cache_text": None,
+    }
+    referential = is_conversation_dependent(user_message)
 
-    # 3. Hybrid retrieval
+    # ── Fast path 1: first message of a conversation that was answered before (no LLM, no search) ──
+    if not history and not referential:
+        hit = await get_cached_answer(namespace_id, user_message)
+        if hit:
+            ctx.update(cached=True, score=hit.get("score"))
+            return _tracked(_replay(hit["answer"]), ctx), {"detected_lang": lang, "cached": True}
+
+    # ── Make follow-ups standalone using the conversation (skipped for the first message: saves a call) ──
+    if history:
+        rewritten, rewrite_ok = await rewrite_query_checked(user_message, history, lang, usage)
+    else:
+        rewritten, rewrite_ok = user_message, True
+
+    cache_text = None
+    if not referential:
+        cache_text = user_message if not history else (rewritten if rewrite_ok else None)
+
+    # ── Fast path 2: a follow-up whose standalone form was answered before ──
+    if history and cache_text:
+        hit = await get_cached_answer(namespace_id, cache_text)
+        if hit:
+            ctx.update(cached=True, score=hit.get("score"))
+            return _tracked(_replay(hit["answer"]), ctx), {"detected_lang": lang, "cached": True}
+
+    # ── Full pipeline ──
     candidates = await hybrid_retrieve(namespace_id, rewritten, lang=lang)
-
-    # 4. Re-ranking
     top_chunks = await rerank(rewritten, candidates, top_n=5)
     top_score = get_top_score(top_chunks)
 
+    if not top_chunks and not history:
+        ctx["score"] = 0.0
+        return _tracked(_canned(NO_DOCS_MESSAGE), ctx), {"detected_lang": lang, "top_score": 0.0, "top_chunks": []}
+
     translation_used = False
-
-    if not top_chunks:
-        async def _no_context():
-            yield "I could not find any relevant information in the uploaded documents."
-        return _no_context(), {"detected_lang": lang, "top_score": 0.0, "translation_used": False, "top_chunks": []}
-
-    # 5. Translation fallback if confidence low
-    if top_score < CONFIDENCE_THRESHOLD and lang != "en":
+    if top_chunks and top_score < CONFIDENCE_THRESHOLD and lang != "en":
         en_query = await translate_to_english(rewritten, lang)
         if en_query:
             en_candidates = await hybrid_retrieve(namespace_id, en_query, lang="en")
             en_chunks = await rerank(en_query, en_candidates, top_n=5)
             en_score = get_top_score(en_chunks)
             if en_score > top_score:
-                top_chunks = en_chunks
-                top_score = en_score
-                translation_used = True
+                top_chunks, top_score, translation_used = en_chunks, en_score, True
 
-    # 6. Stream LLM response
-    history = [{"role": m["role"], "content": m["content"]} for m in chat_history]
-    stream = stream_answer(user_message, top_chunks, history, detected_lang=lang)
+    ctx.update(
+        score=top_score,
+        translation_used=translation_used,
+        cache_text=cache_text,
+        cacheable=bool(cache_text) and bool(top_chunks) and top_score >= CONFIDENCE_THRESHOLD,
+    )
 
+    stream = stream_answer(user_message, top_chunks, history, detected_lang=lang, usage=usage)
     metadata = {
         "detected_lang": lang,
         "top_score": top_score,
         "translation_used": translation_used,
         "top_chunks": top_chunks,
     }
-
-    return stream, metadata
+    return _tracked(stream, ctx), metadata

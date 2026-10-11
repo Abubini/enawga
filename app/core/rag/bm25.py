@@ -4,6 +4,9 @@ import logging
 from rank_bm25 import BM25Okapi
 from app.core.redis_client import get_redis
 
+import hashlib
+from collections import OrderedDict
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,34 +38,39 @@ async def build_bm25_index(namespace_id: str, chunks: list[dict]) -> None:
     await redis.set(key, json.dumps(corpus))
 
 
+_BM25_CACHE: "OrderedDict[str, tuple[str, BM25Okapi, list]]" = OrderedDict()
+_BM25_CACHE_MAX = 32
+
+
 async def bm25_search(namespace_id: str, query: str, lang: str = "en", top_n: int = 20) -> list[dict]:
-    """Load BM25 index from Redis and search."""
+    """Load BM25 index from Redis (built once, reused until the stored corpus changes) and search."""
     redis = await get_redis()
-    key = f"bm25:{namespace_id}"
-    data = await redis.get(key)
+    data = await redis.get(f"bm25:{namespace_id}")
     if not data:
         return []
 
-    corpus_data = json.loads(data)
-    if not corpus_data:
-        return []
+    signature = hashlib.md5(data.encode("utf-8")).hexdigest()
+    cached = _BM25_CACHE.get(namespace_id)
+    if cached and cached[0] == signature:
+        _BM25_CACHE.move_to_end(namespace_id)
+        _, bm25, corpus_data = cached
+    else:
+        corpus_data = json.loads(data)
+        if not corpus_data:
+            return []
+        tokenized_corpus = [_tokenize(item["text"], item.get("lang", "en")) for item in corpus_data]
+        bm25 = BM25Okapi(tokenized_corpus)
+        _BM25_CACHE[namespace_id] = (signature, bm25, corpus_data)
+        while len(_BM25_CACHE) > _BM25_CACHE_MAX:
+            _BM25_CACHE.popitem(last=False)
 
-    tokenized_corpus = [_tokenize(item["text"], item.get("lang", "en")) for item in corpus_data]
-    bm25 = BM25Okapi(tokenized_corpus)
-
-    tokenized_query = _tokenize(query, lang)
-    scores = bm25.get_scores(tokenized_query)
-
+    scores = bm25.get_scores(_tokenize(query, lang))
     ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)[:top_n]
     results = []
     for idx, score in ranked:
         if score > 0:
             item = corpus_data[idx]
-            results.append({
-                "id": item.get("id", str(idx)),
-                "text": item["text"],
-                "score": float(score),
-            })
+            results.append({"id": item.get("id", str(idx)), "text": item["text"], "score": float(score)})
     return results
 
 

@@ -22,6 +22,8 @@ from app.middleware.rate_limit import check_rate_limit
 from app.workers.jobs import enqueue_ingest
 from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS
 
+from app.core.rag.sse import sse_response
+
 router = APIRouter()
 v1_router = APIRouter()  # /v1/* developer endpoints
 
@@ -303,11 +305,8 @@ async def developer_chat(
     await check_rate_limit(f"ratelimit:api:{project_id}", limit=rate_limit, window_seconds=60)
 
     history = [{"role": m.role, "content": m.content} for m in body.history]
-    stream, metadata = await run_query_pipeline(project.namespace_id, body.message, history)
-
-    async def event_stream():
-        async for token in stream:
-            yield f"data: {token}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    stream, metadata = await run_query_pipeline(
+        project.namespace_id, body.message, history,
+        session_id=body.session_id, user_id=project.user_id,
+    )
+    return sse_response(stream)
