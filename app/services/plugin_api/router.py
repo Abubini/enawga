@@ -1,10 +1,13 @@
 """Plug & Play API Service: developer-facing REST endpoint + embeddable JS widget."""
+import re
 import uuid
+import hmac
+import base64
 import hashlib
 import secrets
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Request
-from fastapi.responses import StreamingResponse, PlainTextResponse
+from fastapi.responses import StreamingResponse, PlainTextResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
@@ -23,6 +26,10 @@ from app.workers.jobs import enqueue_ingest
 from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS
 
 from app.core.rag.sse import sse_response
+
+from app.core.rag.sse import sse_response
+from app.middleware.rate_limit import check_rate_limit, get_client_ip
+from app.services.plugin_api.widget import WIDGET_JS
 
 router = APIRouter()
 v1_router = APIRouter()  # /v1/* developer endpoints
@@ -48,6 +55,58 @@ def _generate_api_key(is_public: bool = False) -> tuple[str, str, str]:
     key_hash = hashlib.sha256(raw.encode()).hexdigest()
     key_prefix = raw[:12]
     return raw, key_hash, key_prefix
+
+# ── Public embed key ──────────────────────────────────────────────────────────
+# The public key is safe to show in a website's HTML, so (unlike secret keys) it is derived from the
+# server secret and can be displayed again at any time. Only its hash is stored, as for every key.
+_PUBLIC_LABEL = re.compile(r"^embed-v(\d+)$")
+
+
+def _derive_public_key(project_id: str, version: int) -> str:
+    digest = hmac.new(
+        settings.SECRET_KEY.encode(), f"public-embed-key:{project_id}:{version}".encode(), hashlib.sha256
+    ).digest()
+    return "pk_live_" + base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+async def _ensure_public_key(project_id: str, db: AsyncSession, rotate: bool = False) -> str:
+    """Return the project's public key, creating it (or rotating it) if needed. Heals old projects too."""
+    result = await db.execute(
+        select(APIKey).where(APIKey.project_id == project_id, APIKey.is_public.is_(True))
+    )
+    current_version = 0
+    current_row = None
+    for row in result.scalars().all():
+        match = _PUBLIC_LABEL.match(row.label or "")
+        if not match:
+            await db.delete(row)  # legacy random public key: its value was never retrievable
+            continue
+        version = int(match.group(1))
+        expected_hash = hashlib.sha256(_derive_public_key(project_id, version).encode()).hexdigest()
+        if expected_hash == row.key_hash and version >= current_version:
+            if current_row is not None:
+                await db.delete(current_row)
+            current_version, current_row = version, row
+        else:
+            await db.delete(row)
+
+    if current_row is not None and not rotate:
+        return _derive_public_key(project_id, current_version)
+    if current_row is not None:
+        await db.delete(current_row)
+
+    new_version = current_version + 1
+    raw = _derive_public_key(project_id, new_version)
+    db.add(APIKey(
+        id=str(uuid.uuid4()),
+        project_id=project_id,
+        key_hash=hashlib.sha256(raw.encode()).hexdigest(),
+        key_prefix=raw[:12],
+        label=f"embed-v{new_version}",
+        is_public=True,
+    ))
+    await db.flush()
+    return raw
 
 
 @router.post("/projects", response_model=APIProjectResponse)
@@ -87,16 +146,8 @@ async def create_project(
     db.add(api_key)
 
     # Generate public embed key
-    pub_raw, pub_hash, pub_prefix = _generate_api_key(is_public=True)
-    pub_key_record = APIKey(
-        id=str(uuid.uuid4()),
-        project_id=project_id,
-        key_hash=pub_hash,
-        key_prefix=pub_prefix,
-        label="embed",
-        is_public=True,
-    )
-    db.add(pub_key_record)
+    await db.flush()
+    await _ensure_public_key(project_id, db)
     await db.flush()
 
     resp = APIProjectResponse.model_validate(project)
@@ -188,11 +239,23 @@ async def list_api_keys(
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
 
+    await _ensure_public_key(project_id, db)
+
     result = await db.execute(
-        select(APIKey).where(APIKey.project_id == project_id)
+        select(APIKey)
+        .where(APIKey.project_id == project_id)
+        .order_by(APIKey.created_at)
+        .execution_options(populate_existing=True)
     )
-    keys = result.scalars().all()
-    return [APIKeyResponse.model_validate(k) for k in keys]
+    out = []
+    for k in result.scalars().all():
+        item = APIKeyResponse.model_validate(k)
+        if k.is_public:
+            match = _PUBLIC_LABEL.match(k.label or "")
+            if match:
+                item.key = _derive_public_key(project_id, int(match.group(1)))  # public keys are not secret
+        out.append(item)
+    return out
 
 
 @router.post("/projects/{project_id}/keys", response_model=APIKeyResponse)
@@ -237,12 +300,13 @@ async def revoke_api_key(
     api_key = await db.get(APIKey, key_id)
     if not api_key or api_key.project_id != project_id:
         raise HTTPException(status_code=404, detail="API key not found")
+    if api_key.is_public:
+        raise HTTPException(status_code=400, detail="The public key can't be revoked. Use Rotate to replace it.")
 
     await db.delete(api_key)
 
-
-@router.get("/projects/{project_id}/embed-script", response_class=PlainTextResponse)
-async def get_embed_script(
+@router.post("/projects/{project_id}/keys/public/rotate")
+async def rotate_public_key(
     project_id: str,
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
@@ -250,26 +314,33 @@ async def get_embed_script(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
+    return {"key": await _ensure_public_key(project_id, db, rotate=True)}
 
-    # Get the public key
-    pub_key = await db.scalar(
-        select(APIKey).where(APIKey.project_id == project_id, APIKey.is_public == True)
+@router.get("/projects/{project_id}/embed-script", response_class=PlainTextResponse)
+async def get_embed_script(
+    project_id: str,
+    request: Request,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    project = await db.get(Project, project_id)
+    if not project or project.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    public_key = await _ensure_public_key(project_id, db)
+    api_url = (getattr(settings, "PUBLIC_API_URL", "") or str(request.base_url)).rstrip("/")
+
+    return (
+        "<!-- Enawga chat widget -->\n"
+        "<script\n"
+        f'  src="{api_url}/v1/widget.js"\n'
+        f'  data-project-id="{project_id}"\n'
+        f'  data-api-key="{public_key}"\n'
+        '  data-title="Support"\n'
+        '  data-welcome="Hi! Ask me anything."\n'
+        '  data-color="#4F46E5"\n'
+        '  data-position="bottom-right"></script>'
     )
-    pub_key_value = pub_key.key_prefix + "..." if pub_key else "YOUR_PUBLIC_KEY"
-
-    script = f"""<!-- RAG Support Chat Widget -->
-<script>
-(function() {{
-  var s = document.createElement("script");
-  s.src = "{settings.CDN_URL}/widget/v1/embed.js";
-  s.setAttribute("data-project-id", "{project_id}");
-  s.setAttribute("data-api-key", "{pub_key_value}");
-  s.setAttribute("data-position", "bottom-right");
-  s.setAttribute("data-theme", "indigo");
-  document.head.appendChild(s);
-}})();
-</script>"""
-    return script
 
 
 @router.delete("/projects/{project_id}", status_code=204)
@@ -288,6 +359,15 @@ async def delete_project(
 
 # ── Developer chat endpoint (/v1/chat/{projectId}) ─────────────────────────────
 
+@v1_router.get("/widget.js")
+async def widget_script():
+    return Response(
+        content=WIDGET_JS,
+        media_type="application/javascript",
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
 @v1_router.post("/chat/{project_id}")
 async def developer_chat(
     project_id: str,
@@ -299,10 +379,16 @@ async def developer_chat(
     if project.id != project_id:
         raise HTTPException(status_code=403, detail="API key does not belong to this project")
 
-    # Rate limit by project
+    # Browser traffic (public key): limit each visitor and each IP so one person can't use up the quota.
+    # Server-to-server traffic (secret key) only has the project-wide ceiling below.
+    if request.headers.get("x-api-key", "").startswith("pk_"):
+        visitor = re.sub(r"[^A-Za-z0-9_-]", "", body.session_id)[:64] or "anon"
+        await check_rate_limit(f"ratelimit:apivisitor:{project_id}:{visitor}", 40, 600, what="messages")
+        await check_rate_limit(f"ratelimit:apiip:{project_id}:{get_client_ip(request)}", 150, 600, what="messages")
+
     user = await db.get(User, project.user_id)
-    rate_limit = 60 if user and user.plan == "pro" else 600
-    await check_rate_limit(f"ratelimit:api:{project_id}", limit=rate_limit, window_seconds=60)
+    project_limit = 600 if user and user.plan == "enterprise" else 300   # requests per minute, whole project
+    await check_rate_limit(f"ratelimit:api:{project_id}", limit=project_limit, window_seconds=60, what="requests")
 
     history = [{"role": m.role, "content": m.content} for m in body.history]
     stream, metadata = await run_query_pipeline(

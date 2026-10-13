@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     R2_SECRET_ACCESS_KEY: str = ""
     R2_BUCKET_NAME: str = "rag-platform"
     CDN_URL: str = ""
+    PUBLIC_API_URL: str = ""  # public URL of this API, e.g. https://api.yourdomain.com (used in embed snippets)
 
     # Resend Email
     RESEND_API_KEY: str = ""

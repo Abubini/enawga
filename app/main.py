@@ -34,6 +34,9 @@ from app.admin.router import router as admin_router
 # MCP SSE router
 from app.mcp_server.sse_router import router as mcp_router
 
+
+from app.middleware.cors import setup_cors, SecurityHeadersMiddleware, RequestIdMiddleware, PublicApiCORSMiddleware
+
 logging.basicConfig(level=logging.INFO if settings.APP_ENV != "production" else logging.WARNING)
 logger = logging.getLogger(__name__)
 
@@ -72,6 +75,7 @@ def create_app() -> FastAPI:
     setup_cors(app)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestIdMiddleware)
+    app.add_middleware(PublicApiCORSMiddleware)
 
     # ── Auth ──────────────────────────────────────────────────────────────────
     app.include_router(auth_router, prefix="/auth", tags=["Authentication"])

@@ -5,6 +5,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 from app.config import settings
+from starlette.datastructures import MutableHeaders
+import re
 
 
 def setup_cors(app: FastAPI):
@@ -43,3 +45,62 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
         return response
+
+
+_ORIGIN_RE = re.compile(r"^(null|https?://[^\s]+)$")
+
+
+class PublicApiCORSMiddleware:
+    """
+    /v1/* is called straight from browsers on customers' websites (any origin, including file:// and blob:),
+    authenticated only by the X-API-Key header - never by cookies. Because no cookie or session gives access
+    here, it is safe to echo the caller's origin (this also keeps `credentials: 'include'` fetches working).
+    """
+
+    PATH_PREFIX = "/v1/"
+    ALLOW_HEADERS = "Content-Type, X-API-Key, Authorization"
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def _origin(scope) -> str | None:
+        for key, value in scope["headers"]:
+            if key == b"origin":
+                origin = value.decode("latin-1")
+                return origin if _ORIGIN_RE.match(origin) else None
+        return None
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith(self.PATH_PREFIX):
+            await self.app(scope, receive, send)
+            return
+
+        origin = self._origin(scope)
+
+        if scope["method"] == "OPTIONS":
+            headers = {
+                "Access-Control-Allow-Origin": origin or "*",
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": self.ALLOW_HEADERS,
+                "Access-Control-Max-Age": "86400",
+                "Vary": "Origin",
+            }
+            if origin:
+                headers["Access-Control-Allow-Credentials"] = "true"
+            await Response(status_code=204, headers=headers)(scope, receive, send)
+            return
+
+        async def send_with_cors(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Access-Control-Allow-Origin"] = origin or "*"  # replaces the app-wide CORS value
+                headers["Vary"] = "Origin"
+                if origin:
+                    headers["Access-Control-Allow-Credentials"] = "true"
+                elif "access-control-allow-credentials" in headers:
+                    del headers["access-control-allow-credentials"]
+                headers["Access-Control-Expose-Headers"] = "X-Request-Id, Retry-After"
+            await send(message)
+
+        await self.app(scope, receive, send_with_cors)
