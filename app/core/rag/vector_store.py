@@ -2,7 +2,7 @@
 import uuid
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
-    Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue
+    Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue, FilterSelector
 )
 from app.config import settings
 from app.core.rag.cache import bump_namespace_version
@@ -110,3 +110,38 @@ async def get_collection_info(namespace_id: str) -> dict:
         }
     except Exception:
         return {}
+
+
+async def delete_document_points(namespace_id: str, document_id: str) -> None:
+    """Remove every vector that belongs to one document (matched on the document_id stored with each chunk)."""
+    client = get_qdrant_client()
+    try:
+        await client.delete(
+            collection_name=namespace_id,
+            points_selector=FilterSelector(
+                filter=Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))])
+            ),
+        )
+    except Exception:
+        pass  # collection may not exist (e.g. nothing was ever indexed)
+    await bump_namespace_version(namespace_id)
+
+
+async def scroll_all_chunks(namespace_id: str) -> list[dict] | None:
+    """Read every indexed chunk (id, text, lang) of a namespace. Returns None if the collection can't be read."""
+    client = get_qdrant_client()
+    items: list[dict] = []
+    offset = None
+    try:
+        while True:
+            points, offset = await client.scroll(
+                collection_name=namespace_id, limit=256, offset=offset, with_payload=True, with_vectors=False
+            )
+            for point in points:
+                payload = point.payload or {}
+                items.append({"id": str(point.id), "text": payload.get("text", ""), "lang": payload.get("lang", "en")})
+            if offset is None:
+                break
+    except Exception:
+        return None
+    return items

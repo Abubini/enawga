@@ -19,6 +19,10 @@ from app.core.storage.r2 import download_file
 
 from app.config import settings
 
+from app.core.cleanup import sweep_expired_instant_sessions
+
+SWEEP_INTERVAL_SECONDS = 600
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ingest_worker")
 
@@ -304,6 +308,22 @@ async def run_cleanup_worker():
             await asyncio.sleep(2)
 
 
+async def run_instant_sweeper():
+    """Periodically purge expired Instant Chat sessions (vectors, files, chat logs, DB rows)."""
+    logger.info("Instant-session sweeper started.")
+    await asyncio.sleep(30)  # let the rest of the stack finish starting
+    while running:
+        try:
+            purged = await sweep_expired_instant_sessions()
+            if purged:
+                logger.info(f"Instant cleanup: purged {purged} expired session(s)")
+        except Exception as e:
+            logger.error(f"Instant sweeper error: {e}", exc_info=True)
+        for _ in range(SWEEP_INTERVAL_SECONDS):
+            if not running:
+                break
+            await asyncio.sleep(1)
+
 def handle_signal(sig, frame):
     global running
     logger.info("Shutdown signal received")
@@ -319,6 +339,7 @@ if __name__ == "__main__":
             run_ingest_worker(),
             run_github_worker(),
             run_cleanup_worker(),
+            run_instant_sweeper(),
         )
 
     asyncio.run(main())

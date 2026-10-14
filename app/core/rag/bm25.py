@@ -77,3 +77,15 @@ async def bm25_search(namespace_id: str, query: str, lang: str = "en", top_n: in
 async def delete_bm25_index(namespace_id: str) -> None:
     redis = await get_redis()
     await redis.delete(f"bm25:{namespace_id}")
+
+async def rebuild_bm25_from_qdrant(namespace_id: str) -> None:
+    """Rebuild the keyword index from everything currently indexed (used after deleting a document)."""
+    from app.core.rag.vector_store import scroll_all_chunks
+
+    chunks = await scroll_all_chunks(namespace_id)
+    if chunks is None:
+        return  # couldn't read the collection: keep the old index rather than wiping it
+    if not chunks:
+        await delete_bm25_index(namespace_id)
+        return
+    await build_bm25_index(namespace_id, chunks)

@@ -8,6 +8,8 @@ from app.core.rag.vector_store import create_collection, upsert_chunks
 from app.core.rag.bm25 import build_bm25_index
 from app.core.redis_client import get_redis
 
+from app.core.rag.bm25 import rebuild_bm25_from_qdrant
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,7 +74,7 @@ async def ingest_document(
     await _update_progress(document_id, "building_bm25", 90)
 
     # 6. Build/rebuild BM25 index
-    await build_bm25_index(namespace_id, chunks)
+    await rebuild_bm25_from_qdrant(namespace_id)
 
     await _update_progress(document_id, "done", 100)
 

@@ -5,6 +5,8 @@ import hmac
 import base64
 import hashlib
 import secrets
+import json
+
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Request
 from fastapi.responses import StreamingResponse, PlainTextResponse, Response
@@ -15,7 +17,7 @@ from app.core.db.database import get_db
 from app.core.db.models import User, Project, Document, APIKey
 from app.core.db.schemas import (
     CreateProjectRequest, APIProjectResponse, CreateAPIKeyRequest,
-    APIKeyResponse, DeveloperChatRequest,
+    APIKeyResponse, DeveloperChatRequest, DocumentResponse,
 )
 from app.core.auth.dependencies import get_current_active_user, require_plan, get_project_from_api_key
 from app.core.storage.r2 import upload_file
@@ -30,6 +32,10 @@ from app.core.rag.sse import sse_response
 from app.core.rag.sse import sse_response
 from app.middleware.rate_limit import check_rate_limit, get_client_ip
 from app.services.plugin_api.widget import WIDGET_JS
+
+
+from app.core.redis_client import get_redis
+from app.core.cleanup import delete_document_data
 
 router = APIRouter()
 v1_router = APIRouter()  # /v1/* developer endpoints
@@ -109,6 +115,115 @@ async def _ensure_public_key(project_id: str, db: AsyncSession, rotate: bool = F
     return raw
 
 
+# ── Secret-key (server-to-server) access ──────────────────────────────────────
+MAX_FILES_PER_REQUEST = 10
+
+
+async def get_project_from_secret_key(
+    request: Request,
+    x_api_key: str = Header(...),
+    db: AsyncSession = Depends(get_db),
+) -> Project:
+    """
+    For the management endpoints (upload / list / delete documents, project info).
+    Only SECRET keys work, and never from a browser - a secret key in a web page is a leaked key.
+    """
+    if request.headers.get("origin"):
+        raise HTTPException(
+            status_code=403,
+            detail="Secret keys must never be used in a browser. Call this endpoint from your own server.",
+        )
+    key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
+    api_key = await db.scalar(select(APIKey).where(APIKey.key_hash == key_hash))
+    if not api_key:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    if api_key.is_public:
+        raise HTTPException(
+            status_code=403,
+            detail="This endpoint needs a secret key (sk_live_...). Public keys can only be used for chat.",
+        )
+    project = await db.get(Project, api_key.project_id)
+    if not project or project.deleted_at is not None or project.type != "api":
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    api_key.last_used_at = datetime.now(timezone.utc)
+    await check_rate_limit(f"ratelimit:apimgmt:{project.id}", limit=120, window_seconds=60, what="requests")
+    return project
+
+
+def _safe_filename(name: str | None) -> str:
+    name = (name or "upload").replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).strip() or "upload"
+    return name[-150:]
+
+
+async def _ingest_uploads(project: Project, user: User, files: list[UploadFile], db: AsyncSession) -> list[dict]:
+    """Validate, store and queue documents. Shared by the dashboard upload and the secret-key API."""
+    import magic
+
+    if not files:
+        raise HTTPException(status_code=400, detail="No files were uploaded.")
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(status_code=400, detail=f"Upload at most {MAX_FILES_PER_REQUEST} files per request.")
+
+    limits = PLAN_LIMITS[user.plan]
+    max_bytes = limits["file_size_mb"] * 1024 * 1024
+
+    existing = await db.scalar(select(func.count(Document.id)).where(Document.project_id == project.id))
+    max_docs = limits["docs_per_project"]
+    if max_docs != float("inf") and existing + len(files) > max_docs:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Plan limit reached: max {int(max_docs)} documents per project (this project has {existing}).",
+        )
+
+    # Validate the whole batch first so a bad file doesn't leave half the batch uploaded
+    prepared = []
+    for upload in files:
+        name = _safe_filename(upload.filename)
+        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        if ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext or name}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+            )
+        content = await upload.read()
+        if not content:
+            raise HTTPException(status_code=400, detail=f"'{name}' is empty.")
+        if len(content) > max_bytes:
+            raise HTTPException(status_code=413, detail=f"'{name}' exceeds the {limits['file_size_mb']}MB limit.")
+        prepared.append((name, content, magic.from_buffer(content, mime=True)))
+
+    results = []
+    for name, content, mime in prepared:
+        storage_path = f"api/{project.id}/{uuid.uuid4()}_{name}"
+        await upload_file(content, storage_path, mime)
+
+        doc = Document(
+            id=str(uuid.uuid4()),
+            project_id=project.id,
+            filename=name,
+            storage_path=storage_path,
+            file_size=len(content),
+            mime_type=mime,
+            status="pending",
+        )
+        db.add(doc)
+        await db.commit()  # the worker must be able to see the row before it picks up the job
+
+        await enqueue_ingest(
+            document_id=doc.id,
+            namespace_id=project.namespace_id,
+            storage_path=storage_path,
+            project_id=project.id,
+            user_id=project.user_id,
+            file_bytes=content,
+            filename=name,
+            mime_type=mime,
+        )
+        results.append({"document_id": doc.id, "filename": name, "status": "processing"})
+    return results
+
 @router.post("/projects", response_model=APIProjectResponse)
 async def create_project(
     body: CreateProjectRequest,
@@ -165,44 +280,7 @@ async def upload_project_doc(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id or project.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Project not found")
-
-    max_mb = PLAN_LIMITS[user.plan]["file_size_mb"]
-    results = []
-    for file in files:
-        content = await file.read()
-        if len(content) > max_mb * 1024 * 1024:
-            raise HTTPException(status_code=413, detail=f"File exceeds {max_mb}MB")
-
-        import magic
-        mime = magic.from_buffer(content, mime=True)
-        storage_path = f"api/{project_id}/{uuid.uuid4()}_{file.filename}"
-        await upload_file(content, storage_path, mime)
-
-        doc = Document(
-            id=str(uuid.uuid4()),
-            project_id=project_id,
-            filename=file.filename or "upload",
-            storage_path=storage_path,
-            file_size=len(content),
-            mime_type=mime,
-            status="pending",
-        )
-        db.add(doc)
-        await db.flush()
-
-        await enqueue_ingest(
-            document_id=doc.id,
-            namespace_id=project.namespace_id,
-            storage_path=storage_path,
-            project_id=project_id,
-            user_id=user.id,
-            file_bytes=content,
-            filename=file.filename or "upload",
-            mime_type=mime,
-        )
-        results.append({"document_id": doc.id, "status": "processing"})
-
-    return results
+    return await _ingest_uploads(project, user, files, db)
 
 
 @router.get("/projects/{project_id}/status")
@@ -358,6 +436,84 @@ async def delete_project(
 
 
 # ── Developer chat endpoint (/v1/chat/{projectId}) ─────────────────────────────
+# ── Secret-key management API (/v1/project, /v1/documents) ────────────────────
+
+async def _get_project_document(db: AsyncSession, project: Project, document_id: str) -> Document:
+    doc = await db.get(Document, document_id)
+    if not doc or doc.project_id != project.id:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return doc
+
+
+@v1_router.get("/project")
+async def v1_get_project(
+    project: Project = Depends(get_project_from_secret_key),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (await db.execute(
+        select(Document.status, func.count(Document.id))
+        .where(Document.project_id == project.id)
+        .group_by(Document.status)
+    )).all()
+    by_status = {status: count for status, count in rows}
+    return {
+        "id": project.id,
+        "name": project.name,
+        "status": project.status,
+        "created_at": project.created_at,
+        "documents": {"total": sum(by_status.values()), "by_status": by_status},
+    }
+
+
+@v1_router.get("/documents", response_model=list[DocumentResponse])
+async def v1_list_documents(
+    project: Project = Depends(get_project_from_secret_key),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        select(Document).where(Document.project_id == project.id).order_by(Document.created_at.desc())
+    )
+    return [DocumentResponse.model_validate(d) for d in result.scalars().all()]
+
+
+@v1_router.post("/documents")
+async def v1_upload_documents(
+    files: list[UploadFile] = File(...),
+    project: Project = Depends(get_project_from_secret_key),
+    db: AsyncSession = Depends(get_db),
+):
+    await check_rate_limit(f"ratelimit:apiupload:{project.id}", limit=20, window_seconds=60, what="uploads")
+    user = await db.get(User, project.user_id)
+    return await _ingest_uploads(project, user, files, db)
+
+
+@v1_router.get("/documents/{document_id}")
+async def v1_get_document(
+    document_id: str,
+    project: Project = Depends(get_project_from_secret_key),
+    db: AsyncSession = Depends(get_db),
+):
+    doc = await _get_project_document(db, project, document_id)
+    redis = await get_redis()
+    progress_raw = await redis.get(f"progress:{doc.id}")
+    progress = json.loads(progress_raw) if progress_raw else {}
+    data = DocumentResponse.model_validate(doc).model_dump(mode="json")
+    data["stage"] = progress.get("stage")
+    data["progress_pct"] = progress.get("pct")
+    return data
+
+
+@v1_router.delete("/documents/{document_id}", status_code=204)
+async def v1_delete_document(
+    document_id: str,
+    project: Project = Depends(get_project_from_secret_key),
+    db: AsyncSession = Depends(get_db),
+):
+    doc = await _get_project_document(db, project, document_id)
+    if doc.status == "processing":
+        raise HTTPException(status_code=409, detail="This document is still being processed. Try again once it has finished.")
+    await delete_document_data(project.namespace_id, doc.id, doc.storage_path)
+    await db.delete(doc)
 
 @v1_router.get("/widget.js")
 async def widget_script():

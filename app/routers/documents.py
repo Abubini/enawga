@@ -10,6 +10,8 @@ from app.core.auth.dependencies import get_current_active_user
 from app.core.rag.vector_store import delete_points
 from app.core.storage.r2 import delete_files
 
+from app.core.cleanup import delete_document_data
+
 router = APIRouter()
 
 
@@ -92,11 +94,10 @@ async def delete_document(
         raise HTTPException(status_code=403, detail="Access denied")
 
     # Delete from storage
-    try:
-        await delete_files([doc.storage_path])
-    except Exception:
-        pass
+    if doc.status == "processing":
+        raise HTTPException(status_code=409, detail="This document is still being processed. Try again once it has finished.")
 
+    await delete_document_data(project.namespace_id, doc.id, doc.storage_path)
     await db.delete(doc)
 
 
