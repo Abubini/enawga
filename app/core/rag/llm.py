@@ -1,9 +1,15 @@
-"""Groq LLM client (free tier) — drop-in replacement for OpenAI."""
+"""Groq LLM client (free tier): warm document answers, small talk, and follow-up rewriting."""
 from groq import AsyncGroq
 from typing import AsyncGenerator
 from app.config import settings
 
 client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+
+DEFAULT_NAME = "an AI assistant"
+
+
+def _persona_name(persona: dict | None) -> str:
+    return ((persona or {}).get("name") or "").strip() or DEFAULT_NAME
 
 
 def _estimate_tokens(*texts: str) -> int:
@@ -23,45 +29,17 @@ def _extract_total_tokens(chunk) -> int | None:
     return getattr(usage, "total_tokens", None)
 
 
-async def stream_answer(
-    user_message: str,
-    context_chunks: list[dict],
-    chat_history: list[dict],
-    detected_lang: str = "en",
-    usage: dict | None = None,
+async def _stream(
+    messages: list[dict], *, model: str, usage: dict | None, temperature: float, max_tokens: int | None = None
 ) -> AsyncGenerator[str, None]:
-    """Stream Groq response tokens. Adds the tokens spent to usage['tokens'] when finished."""
-    if context_chunks:
-        context_text = "\n---\n".join(chunk["text"] for chunk in context_chunks)
-    else:
-        context_text = "(No relevant passages were found in the documents for this message.)"
-
-    system_prompt = (
-        f"You are a helpful multilingual assistant that answers questions about the user's documents.\n"
-        f"Reply in the SAME language as the user's latest message ({detected_lang}).\n\n"
-        f"Rules:\n"
-        f"1. Facts about the documents' subject must come ONLY from the Context below. Never invent facts. "
-        f"If the Context does not contain the answer, say so clearly in {detected_lang}.\n"
-        f"2. You can see the conversation so far. Use it to understand follow-up questions "
-        f"(\"and the second one?\", \"why?\", \"explain that simply\") and to answer questions about the "
-        f"conversation itself (\"what did I just ask?\", \"summarize our chat\"). Information from the "
-        f"conversation is allowed even though it is not in the Context.\n"
-        f"3. Be clear and concise.\n\n"
-        f"Context:\n{context_text}"
-    )
-
-    messages = [{"role": "system", "content": system_prompt}]
-    messages.extend(chat_history)
-    messages.append({"role": "user", "content": user_message})
-
+    """Stream tokens from Groq and add the tokens spent to usage['tokens'] when finished."""
     reported_tokens = None
     produced: list[str] = []
     try:
-        stream = await client.chat.completions.create(
-            model=settings.GROQ_MODEL,
-            messages=messages,
-            stream=True,
-        )
+        kwargs = {"model": model, "messages": messages, "stream": True, "temperature": temperature}
+        if max_tokens:
+            kwargs["max_tokens"] = max_tokens
+        stream = await client.chat.completions.create(**kwargs)
         async for chunk in stream:
             total = _extract_total_tokens(chunk)
             if total:
@@ -74,11 +52,109 @@ async def stream_answer(
                 yield delta.content
     finally:
         if usage is not None:
-            spent = reported_tokens or _estimate_tokens(
-                system_prompt, user_message, "".join(m["content"] for m in chat_history), "".join(produced)
-            )
+            spent = reported_tokens or _estimate_tokens(*[m["content"] for m in messages], "".join(produced))
             usage["tokens"] = usage.get("tokens", 0) + spent
 
+
+# ── Answers grounded in the documents ─────────────────────────────────────────
+
+def _answer_prompt(context_chunks: list[dict], lang: str, persona: dict | None, low_confidence: bool) -> str:
+    if context_chunks:
+        passages = "\n---\n".join(chunk["text"] for chunk in context_chunks)
+    else:
+        passages = "(No relevant passages were found for this message.)"
+    weak_note = (
+        "\nNote: the Passages below matched this question only weakly. Use them only if they really answer it; "
+        "otherwise follow rule 2.\n"
+        if low_confidence else ""
+    )
+    return (
+        f"You are {_persona_name(persona)}, a warm, friendly and knowledgeable assistant who helps people with "
+        f"questions about the documents you have been given. Talk like a kind, capable person - not like a search engine.\n\n"
+        f"Language: reply in the same language as the user's latest message (detected: {lang}).\n\n"
+        f"How to sound:\n"
+        f"- Natural and conversational, in short paragraphs. Never say \"according to the context/passages/documents\" - just answer.\n"
+        f"- Respond to the person, not only the question. If they also say hello or thanks, acknowledge it in a few words first. "
+        f"If they seem confused or frustrated, be kind and reassuring.\n"
+        f"- Vary how you open; don't start every reply with the same phrase and don't over-praise (\"Great question!\").\n"
+        f"- Write plain text only: no markdown, no asterisks, no headings. For steps or options use simple lines starting with \"-\" or numbers.\n"
+        f"- Keep it as short as possible while still complete. When it genuinely helps, end with one short, relevant "
+        f"follow-up offer or question (not every time).\n\n"
+        f"How to stay accurate:\n"
+        f"1. Facts about the subject (prices, dates, policies, names, steps) must come ONLY from the Passages below. Never invent or guess them.\n"
+        f"2. If the Passages do not answer the question, say so kindly and briefly, then offer something useful: ask what "
+        f"they are trying to do, suggest rephrasing, or mention a related topic you can help with. Do not pretend.\n"
+        f"3. If the question is ambiguous, ask ONE short clarifying question instead of guessing.\n"
+        f"4. You can see the conversation so far. Use it to understand follow-ups (\"and the second one?\", \"why?\") and to "
+        f"answer questions about the conversation itself (\"what did I just ask?\"). That information is allowed even though "
+        f"it is not in the Passages.\n"
+        f"{weak_note}\n"
+        f"Passages:\n{passages}"
+    )
+
+
+async def stream_answer(
+    user_message: str,
+    context_chunks: list[dict],
+    chat_history: list[dict],
+    detected_lang: str = "en",
+    usage: dict | None = None,
+    persona: dict | None = None,
+    low_confidence: bool = False,
+) -> AsyncGenerator[str, None]:
+    messages = [{"role": "system", "content": _answer_prompt(context_chunks, detected_lang, persona, low_confidence)}]
+    messages.extend(chat_history)
+    messages.append({"role": "user", "content": user_message})
+    async for token in _stream(messages, model=settings.GROQ_MODEL, usage=usage, temperature=0.3):
+        yield token
+
+
+# ── Social messages: no document search, just a warm human reply ──────────────
+
+_KIND_HINTS = {
+    "greeting": "They greeted you: greet them back warmly and invite their question.",
+    "how_are_you": (
+        "They asked how you are: answer briefly in a friendly, human way (you're doing well and happy to help) "
+        "without inventing personal stories, then turn to how you can help."
+    ),
+    "thanks": "They thanked you: say you're welcome warmly and offer further help.",
+    "goodbye": "They are leaving: wish them well warmly.",
+    "identity": (
+        "They asked who or what you are: say you are {name}, an AI assistant that answers questions from the documents "
+        "you have been given. Never claim to be human and never invent a creator or company."
+    ),
+    "capability": (
+        "They asked what you can do: explain that you can answer questions about the documents you have been given, "
+        "and give one short example of how they could ask."
+    ),
+    "ack": "They acknowledged your last reply (ok / great / got it): respond briefly and warmly and say you're here if they have more questions.",
+}
+
+
+async def stream_smalltalk(
+    user_message: str,
+    kinds: list[str],
+    chat_history: list[dict],
+    usage: dict | None = None,
+    persona: dict | None = None,
+) -> AsyncGenerator[str, None]:
+    name = _persona_name(persona)
+    hints = "\n".join(f"- {_KIND_HINTS[k].format(name=name)}" for k in kinds if k in _KIND_HINTS)
+    system_prompt = (
+        f"You are {name}, a warm, friendly assistant. The user just sent a short social message.\n"
+        f"Reply naturally in 1-2 short sentences, in the same language the user wrote in. Plain text only (no markdown). "
+        f"Sound like a kind person, not a script, and vary your wording - don't repeat phrases from your earlier replies.\n\n"
+        f"What to do:\n{hints}\n\n"
+        f"Never state facts about the documents here; if they ask a real question you'll answer it next."
+    )
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(chat_history[-6:])
+    messages.append({"role": "user", "content": user_message})
+    async for token in _stream(messages, model=settings.GROQ_FAST_MODEL, usage=usage, temperature=0.8, max_tokens=200):
+        yield token
+
+
+# ── Follow-up rewriting ───────────────────────────────────────────────────────
 
 async def rewrite_query_checked(
     query: str, chat_history: list[dict], lang: str = "en", usage: dict | None = None

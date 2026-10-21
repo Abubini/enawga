@@ -283,6 +283,7 @@ async def public_bot_chat(
     stream, metadata = await run_query_pipeline(
         project.namespace_id, body.message, history,
         session_id=body.session_id, user_id=project.user_id,   # usage is billed to the bot's owner
+        persona={"name": bot.name},
     )
     return sse_response(stream)
 
