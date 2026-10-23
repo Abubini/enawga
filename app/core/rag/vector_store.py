@@ -145,3 +145,33 @@ async def scroll_all_chunks(namespace_id: str) -> list[dict] | None:
     except Exception:
         return None
     return items
+
+async def delete_points_by_source(namespace_id: str, source_file: str) -> None:
+    """Remove every vector that came from one source file (e.g. a GitHub doc file that was deleted)."""
+    client = get_qdrant_client()
+    try:
+        await client.delete(
+            collection_name=namespace_id,
+            points_selector=FilterSelector(
+                filter=Filter(must=[FieldCondition(key="source_file", match=MatchValue(value=source_file))])
+            ),
+        )
+    except Exception:
+        pass
+    await bump_namespace_version(namespace_id)
+
+
+async def delete_stale_points(namespace_id: str, source_file: str, keep_document_id: str) -> None:
+    """After re-indexing a file: remove its OLD vectors (any other document_id) so nothing stale or duplicated survives."""
+    client = get_qdrant_client()
+    try:
+        await client.delete(
+            collection_name=namespace_id,
+            points_selector=FilterSelector(filter=Filter(
+                must=[FieldCondition(key="source_file", match=MatchValue(value=source_file))],
+                must_not=[FieldCondition(key="document_id", match=MatchValue(value=keep_document_id))],
+            )),
+        )
+    except Exception:
+        pass
+    await bump_namespace_version(namespace_id)

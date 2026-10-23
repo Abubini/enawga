@@ -5,13 +5,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
 from app.core.db.database import get_db
-from app.core.db.models import User, Project, MonthlyUsage
+from app.core.db.models import User, Project, MonthlyUsage, GitHubRepo
 from app.core.db.schemas import UserResponse, UsageResponse
 from app.core.auth.dependencies import get_current_active_user
 from app.config import PLAN_LIMITS
+from app.core.github_source import publish_flags
 
 router = APIRouter()
-
 
 @router.get("/me", response_model=UserResponse)
 async def get_me(user: User = Depends(get_current_active_user)):
@@ -76,6 +76,12 @@ async def get_projects(
         )
     )
     projects = result.scalars().all()
+    flags = await publish_flags(db, [p.id for p in projects])
+    repo_ids = {}
+    github_ids = [p.id for p in projects if p.type == "github"]
+    if github_ids:
+        rows = await db.execute(select(GitHubRepo.project_id, GitHubRepo.id).where(GitHubRepo.project_id.in_(github_ids)))
+        repo_ids = {project_id: repo_id for project_id, repo_id in rows.all()}
     return [
         {
             "id": p.id,
@@ -83,6 +89,10 @@ async def get_projects(
             "type": p.type,
             "status": p.status,
             "created_at": p.created_at,
+            # A GitHub project can also be published as a hosted chatbot and/or a Plug & Play API
+            "has_hosted_bot": p.type == "hosted" or flags[p.id]["hosted"],
+            "has_api": p.type == "api" or flags[p.id]["api"],
+            "repo_id": repo_ids.get(p.id),
         }
         for p in projects
     ]

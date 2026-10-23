@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete as sql_delete
 
 from app.core.db.database import get_db
 from app.core.db.models import User, Project, HostedBot, Document, ChatLog
@@ -30,6 +30,8 @@ from app.core.auth.jwt import decode_access_token
 from app.middleware.rate_limit import check_rate_limit, get_client_ip
 
 from app.core.rag.sse import sse_response
+
+from app.core.github_source import get_owned_github_repo, github_source_info
 
 router = APIRouter()
 BOT_TOKEN_EXPIRE_HOURS = 12
@@ -88,6 +90,31 @@ async def _check_bot_limit(user: User, db: AsyncSession):
     if limit != float("inf") and count >= limit:
         raise HTTPException(status_code=403, detail=f"Plan limit reached: max {int(limit)} hosted bots")
 
+async def _create_bot_from_github(body: CreateBotRequest, user: User, db: AsyncSession):
+    """Publish a connected GitHub repo as a hosted chatbot: same project, a chatbot on top. No new project is created."""
+    repo, project = await get_owned_github_repo(db, user, body.github_repo_id)
+    if await db.scalar(select(HostedBot).where(HostedBot.project_id == project.id)):
+        raise HTTPException(status_code=409, detail="This repository already has a hosted chatbot.")
+
+    slug = _slugify(body.name)
+    public_url = f"{settings.FRONTEND_URL}/bot/{slug}"
+    db.add(HostedBot(
+        id=str(uuid.uuid4()),
+        project_id=project.id,
+        slug=slug,
+        public_url=public_url,
+        name=body.name,
+        welcome_message=body.welcome_message,
+        theme_color=body.theme_color,
+    ))
+    await db.flush()
+    return {"bot_id": project.id, "public_url": public_url, "slug": slug}
+
+
+async def _bot_payload(bot: HostedBot, project: Project, db: AsyncSession) -> dict:
+    data = BotResponse.model_validate(bot).model_dump(mode="json")
+    data["source"] = await github_source_info(db, project)   # None for upload-based bots
+    return data
 
 @router.post("/create")
 async def create_bot(
@@ -96,6 +123,8 @@ async def create_bot(
     db: AsyncSession = Depends(get_db),
 ):
     await _check_bot_limit(user, db)
+    if body.github_repo_id:
+        return await _create_bot_from_github(body, user, db)
 
     bot_id = str(uuid.uuid4())
     namespace_id = f"hosted-{bot_id}"
@@ -159,6 +188,12 @@ async def upload_bot_doc(
     if not project or project.user_id != user.id or project.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Bot not found")
 
+    if project.type == "github":
+        raise HTTPException(
+            status_code=400,
+            detail="This chatbot's knowledge comes from a GitHub repository. Update the docs in the repo (or re-sync) instead of uploading files.",
+        )
+
     max_mb = PLAN_LIMITS[user.plan]["file_size_mb"]
     results = []
     for file in files:
@@ -210,7 +245,7 @@ async def get_bot_config(
     bot = await db.scalar(select(HostedBot).where(HostedBot.project_id == bot_id))
     if not bot:
         raise HTTPException(status_code=404, detail="Bot config not found")
-    return BotResponse.model_validate(bot)
+    return await _bot_payload(bot, project, db)
 
 
 @router.put("/{bot_id}/settings")
@@ -239,7 +274,7 @@ async def update_bot_settings(
     if body.password is not None:
         bot.password_hash = hash_password(body.password) if body.password else None
 
-    return BotResponse.model_validate(bot)
+    return await _bot_payload(bot, project, db)
 
 
 @router.post("/{bot_id}/chat")
@@ -255,7 +290,7 @@ async def public_bot_chat(
         raise HTTPException(status_code=404, detail="Bot not available")
 
     project = await db.get(Project, bot.project_id)
-    if not project or project.deleted_at is not None or project.type != "hosted":
+    if not project or project.deleted_at is not None or project.type not in ("hosted", "github"):
         raise HTTPException(status_code=404, detail="Bot not found")
 
     ip = get_client_ip(request)
@@ -345,6 +380,10 @@ async def delete_bot(
     project = await db.get(Project, bot_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Bot not found")
-
+    
+    if project.type == "github":
+        # The knowledge belongs to the GitHub project: only remove the chatbot on top of it
+        await db.execute(sql_delete(HostedBot).where(HostedBot.project_id == project.id))
+        return
     await delete_collection(project.namespace_id)
     project.deleted_at = datetime.now(timezone.utc)

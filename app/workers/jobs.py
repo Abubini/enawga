@@ -58,6 +58,7 @@ async def enqueue_github_initial_ingest(
     repo_name: str,
     doc_files: list[str],
     github_token: str,
+    force: bool = False,
 ) -> str:
     return await _enqueue(GITHUB_QUEUE, "github_initial_ingest", {
         "repo_id": repo_id,
@@ -67,6 +68,7 @@ async def enqueue_github_initial_ingest(
         "repo_name": repo_name,
         "doc_files": doc_files,
         "github_token": github_token,
+        "force": force,
     }, opts={"attempts": 3, "backoff": {"type": "exponential", "delay": 5000}})
 
 

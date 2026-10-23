@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
 from app.core.db.database import get_db
-from app.core.db.models import User, Project, Document, APIKey
+from app.core.db.models import User, Project, Document, APIKey, GitHubDocFile
 from app.core.db.schemas import (
     CreateProjectRequest, APIProjectResponse, CreateAPIKeyRequest,
     APIKeyResponse, DeveloperChatRequest, DocumentResponse,
@@ -37,21 +37,46 @@ from app.services.plugin_api.widget import WIDGET_JS
 from app.core.redis_client import get_redis
 from app.core.cleanup import delete_document_data
 
+from app.core.github_source import get_owned_github_repo, github_source_info, project_has_api
+from sqlalchemy import delete as sql_delete
+
 router = APIRouter()
 v1_router = APIRouter()  # /v1/* developer endpoints
 
 
 async def _check_project_limit(user: User, db: AsyncSession):
-    count = await db.scalar(
+    # API-type projects + GitHub projects that have the Plug & Play API enabled
+    own = await db.scalar(
         select(func.count(Project.id)).where(
             Project.user_id == user.id,
             Project.type == "api",
             Project.deleted_at.is_(None),
         )
     )
+    from_github = await db.scalar(
+        select(func.count(func.distinct(Project.id)))
+        .join(APIKey, APIKey.project_id == Project.id)
+        .where(
+            Project.user_id == user.id,
+            Project.type == "github",
+            Project.deleted_at.is_(None),
+            APIKey.is_public.is_(True),
+        )
+    )
+    count = (own or 0) + (from_github or 0)
     limit = PLAN_LIMITS[user.plan]["api_projects"]
     if limit != float("inf") and count >= limit:
         raise HTTPException(status_code=403, detail=f"Plan limit reached: max {int(limit)} API projects")
+
+
+async def detach_api_keys(db: AsyncSession, project_id: str) -> None:
+    await db.execute(sql_delete(APIKey).where(APIKey.project_id == project_id))
+
+
+async def _require_api_enabled(project: Project, db: AsyncSession) -> None:
+    """A GitHub project only has API keys once the Plug & Play API was enabled on it."""
+    if project.type == "github" and not await project_has_api(db, project.id):
+        raise HTTPException(status_code=404, detail="Plug & Play API is not enabled for this project")
 
 
 def _generate_api_key(is_public: bool = False) -> tuple[str, str, str]:
@@ -143,7 +168,7 @@ async def get_project_from_secret_key(
             detail="This endpoint needs a secret key (sk_live_...). Public keys can only be used for chat.",
         )
     project = await db.get(Project, api_key.project_id)
-    if not project or project.deleted_at is not None or project.type != "api":
+    if not project or project.deleted_at is not None or project.type not in ("api", "github"):
         raise HTTPException(status_code=404, detail="Project not found")
 
     api_key.last_used_at = datetime.now(timezone.utc)
@@ -160,6 +185,11 @@ def _safe_filename(name: str | None) -> str:
 async def _ingest_uploads(project: Project, user: User, files: list[UploadFile], db: AsyncSession) -> list[dict]:
     """Validate, store and queue documents. Shared by the dashboard upload and the secret-key API."""
     import magic
+    if project.type == "github":
+        raise HTTPException(
+            status_code=400,
+            detail="This project's knowledge comes from a GitHub repository. Update the docs in the repo (or re-sync) instead of uploading files.",
+        )
 
     if not files:
         raise HTTPException(status_code=400, detail="No files were uploaded.")
@@ -224,6 +254,25 @@ async def _ingest_uploads(project: Project, user: User, files: list[UploadFile],
         results.append({"document_id": doc.id, "filename": name, "status": "processing"})
     return results
 
+async def _enable_api_on_github(body: CreateProjectRequest, user: User, db: AsyncSession) -> APIProjectResponse:
+    """Publish a connected GitHub repo as a Plug & Play API: same project, new keys. No new project is created."""
+    repo, project = await get_owned_github_repo(db, user, body.github_repo_id)
+    if await project_has_api(db, project.id):
+        raise HTTPException(status_code=409, detail="The Plug & Play API is already enabled for this repository.")
+
+    raw_key, key_hash, key_prefix = _generate_api_key(is_public=False)
+    db.add(APIKey(
+        id=str(uuid.uuid4()), project_id=project.id, key_hash=key_hash,
+        key_prefix=key_prefix, label="default", is_public=False,
+    ))
+    await db.flush()
+    await _ensure_public_key(project.id, db)
+    await db.flush()
+
+    resp = APIProjectResponse.model_validate(project)
+    resp.api_key = raw_key  # shown ONCE
+    return resp
+
 @router.post("/projects", response_model=APIProjectResponse)
 async def create_project(
     body: CreateProjectRequest,
@@ -231,6 +280,8 @@ async def create_project(
     db: AsyncSession = Depends(get_db),
 ):
     await _check_project_limit(user, db)
+    if body.github_repo_id:
+        return await _enable_api_on_github(body, user, db)
 
     project_id = str(uuid.uuid4())
     namespace_id = f"api-{project_id}"
@@ -293,17 +344,24 @@ async def get_project_status(
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    docs_result = await db.execute(
-        select(Document).where(Document.project_id == project_id)
-    )
-    docs = docs_result.scalars().all()
+    source = await github_source_info(db, project)
+    if source:
+        files = (await db.execute(
+            select(GitHubDocFile).where(GitHubDocFile.repo_id == source["repo_id"]).order_by(GitHubDocFile.file_path)
+        )).scalars().all()
+        documents = [
+            {"id": f.id, "filename": f.file_path, "status": "done", "chunk_count": f.chunk_count} for f in files
+        ]
+    else:
+        docs = (await db.execute(select(Document).where(Document.project_id == project_id))).scalars().all()
+        documents = [
+            {"id": d.id, "filename": d.filename, "status": d.status, "chunk_count": d.chunk_count} for d in docs
+        ]
     return {
         "project_id": project_id,
         "status": project.status,
-        "documents": [
-            {"id": d.id, "filename": d.filename, "status": d.status, "chunk_count": d.chunk_count}
-            for d in docs
-        ],
+        "source": source,
+        "documents": documents,
     }
 
 
@@ -316,6 +374,8 @@ async def list_api_keys(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
+    
+    await _require_api_enabled(project, db)
 
     await _ensure_public_key(project_id, db)
 
@@ -346,6 +406,8 @@ async def create_api_key(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
+    
+    await _require_api_enabled(project, db)
 
     raw_key, key_hash, key_prefix = _generate_api_key(is_public=False)
     api_key = APIKey(
@@ -404,6 +466,8 @@ async def get_embed_script(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
+    
+    await _require_api_enabled(project, db)
 
     public_key = await _ensure_public_key(project_id, db)
     api_url = (getattr(settings, "PUBLIC_API_URL", "") or str(request.base_url)).rstrip("/")
@@ -430,7 +494,10 @@ async def delete_project(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
-
+    if project.type == "github":
+        # The knowledge belongs to the GitHub project: only switch the API off (remove its keys)
+        await detach_api_keys(db, project.id)
+        return
     await delete_collection(project.namespace_id)
     project.deleted_at = datetime.now(timezone.utc)
 
@@ -461,6 +528,7 @@ async def v1_get_project(
         "name": project.name,
         "status": project.status,
         "created_at": project.created_at,
+        "source": await github_source_info(db, project),
         "documents": {"total": sum(by_status.values()), "by_status": by_status},
     }
 

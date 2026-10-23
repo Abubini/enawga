@@ -3,6 +3,8 @@ from typing import Optional, List
 from datetime import datetime
 import re
 
+from app.core.github_url import parse_repo_url
+
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
@@ -140,6 +142,7 @@ class CreateBotRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     welcome_message: str = Field(default="Hi! How can I help you?")
     theme_color: str = Field(default="#4F46E5", pattern="^#[0-9A-Fa-f]{6}$")
+    github_repo_id: Optional[str] = None  # publish a connected GitHub repo instead of creating an upload-based bot
 
 
 class UpdateBotSettingsRequest(BaseModel):
@@ -181,6 +184,7 @@ class VerifyBotPasswordRequest(BaseModel):
 class CreateProjectRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: Optional[str] = None
+    github_repo_id: Optional[str] = None  # enable the API on a connected GitHub repo instead of creating a new project
 
 
 class APIProjectResponse(BaseModel):
@@ -229,10 +233,10 @@ class ConnectRepoRequest(BaseModel):
     @field_validator("repo_url")
     @classmethod
     def validate_repo_url(cls, v: str) -> str:
-        pattern = r"^https://github\.com/[\w\-\.]+/[\w\-\.]+$"
-        if not re.match(pattern, v):
-            raise ValueError("Invalid GitHub repository URL")
-        return v
+        parsed = parse_repo_url(v)
+        if not parsed:
+            raise ValueError("That doesn't look like a GitHub repository. Use a link like https://github.com/owner/repo")
+        return f"https://github.com/{parsed[0]}/{parsed[1]}"
 
 
 class GitHubRepoResponse(BaseModel):

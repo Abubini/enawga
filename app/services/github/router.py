@@ -4,17 +4,23 @@ import re
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 
 from app.core.db.database import get_db
-from app.core.db.models import User, Project, GitHubRepo, GitHubDocFile, GitHubCommitEvent
+from app.core.db.models import User, Project, GitHubRepo, GitHubDocFile, GitHubCommitEvent, HostedBot
 from app.core.db.schemas import ConnectRepoRequest, GitHubRepoResponse, UpdateRepoSettingsRequest
 from app.core.auth.dependencies import get_current_active_user, require_plan
 from app.core.rag.vector_store import create_collection, delete_collection
-from app.services.github.connector import GitHubConnector
+from app.services.github.connector import GitHubConnector, webhook_public_url, is_publicly_reachable
 from app.workers.jobs import enqueue_github_initial_ingest
 from app.config import PLAN_LIMITS
 from app.core.encryption import encrypt_value, decrypt_value
+
+from app.core.github_source import get_owned_github_repo, project_has_api, publish_flags, detach_publishing
+from app.core.rag.bm25 import delete_bm25_index
+
+
+from app.core.github_url import parse_repo_url
 
 router = APIRouter()
 
@@ -33,6 +39,24 @@ async def _check_repo_limit(user: User, db: AsyncSession):
         raise HTTPException(status_code=403, detail=f"Plan limit reached: max {int(limit)} GitHub repos")
 
 
+def _webhook_failure_notice(error: Exception) -> str:
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if status in (403, 404):
+        return (
+            "Couldn't create the webhook, so this repository will be checked for new commits about every minute "
+            "(polling) instead. For instant updates the token needs permission to manage webhooks (classic token: "
+            "'admin:repo_hook' scope; fine-grained token: Repository permissions → Webhooks: Read and write) and you "
+            "must be an admin of the repository."
+        )
+    if status == 422:
+        return (
+            "GitHub says a webhook for this server already exists on the repository (probably from an earlier "
+            "connection). Using polling instead - delete the old webhook under the repository's Settings → Webhooks "
+            "if you want instant updates."
+        )
+    return "Couldn't create the webhook, so this repository will be checked for new commits about every minute (polling) instead."
+
+
 @router.post("/connect")
 async def connect_repo(
     body: ConnectRepoRequest,
@@ -41,18 +65,43 @@ async def connect_repo(
 ):
     await _check_repo_limit(user, db)
 
+    parsed = parse_repo_url(body.repo_url)
+    if not parsed:
+        raise HTTPException(status_code=400, detail="That doesn't look like a GitHub repository link.")
+    owner, repo_name = parsed
+    repo_url = f"https://github.com/{owner}/{repo_name}"
+
+    already = await db.scalar(
+        select(GitHubRepo.id).join(Project, GitHubRepo.project_id == Project.id).where(
+            Project.user_id == user.id,
+            Project.deleted_at.is_(None),
+            func.lower(GitHubRepo.owner) == owner.lower(),
+            func.lower(GitHubRepo.repo_name) == repo_name.lower(),
+        )
+    )
+    if already:
+        raise HTTPException(status_code=409, detail=f"{owner}/{repo_name} is already connected.")
+
+    # ── Check everything BEFORE creating anything, and explain failures clearly ──
     connector = GitHubConnector(body.github_token)
-    # Validate token and extract owner/repo
-    match = re.match(r"https://github\.com/([\w\-\.]+)/([\w\-\.]+)", body.repo_url)
-    if not match:
-        raise HTTPException(status_code=400, detail="Invalid GitHub repo URL")
-    owner, repo_name = match.group(1), match.group(2)
+    repo_info = await connector.check_repo_access(owner, repo_name)                 # 1) can the token see the repo?
+    owner, repo_name = repo_info.get("owner", {}).get("login", owner), repo_info.get("name", repo_name)  # real spelling
+    branch = repo_info.get("default_branch") or "main"
+    doc_files = await connector.discover_doc_files_checked(owner, repo_name, branch)  # 2) can it read the files?
+    if not doc_files:                                                               # 3) is there documentation?
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"No documentation files were found in {owner}/{repo_name} (branch '{branch}'). I look for README / "
+                f"CHANGELOG / CONTRIBUTING / LICENSE files at the top level, and .md, .mdx, .rst or .txt files inside "
+                f"folders named docs, doc, documentation, guides, manual or wiki."
+            ),
+        )
+    head_sha = await connector.get_branch_sha(owner, repo_name, branch)
 
-    await connector.validate_token()
-
+    # ── Create the project ──
     project_id = str(uuid.uuid4())
     namespace_id = f"github-{project_id}"
-
     project = Project(
         id=project_id,
         user_id=user.id,
@@ -63,41 +112,47 @@ async def connect_repo(
     )
     db.add(project)
     await db.flush()
-
     await create_collection(namespace_id)
 
-    # Register webhook if applicable
+    # ── Real-time updates need a webhook GitHub can reach; otherwise fall back to polling ──
+    tracking_mode = body.tracking_mode
+    notice = None
     webhook_id = None
     webhook_secret_enc = None
-    if body.tracking_mode == "webhook":
-        try:
-            import secrets as sec
-            webhook_secret = sec.token_hex(32)
-            webhook_id = await connector.register_webhook(
-                owner, repo_name, webhook_secret
+    if tracking_mode == "webhook":
+        if not is_publicly_reachable(webhook_public_url()):
+            tracking_mode = "polling"
+            notice = (
+                "Webhooks only work when GitHub can reach your server over a public https:// address (set "
+                "PUBLIC_API_URL when you deploy). Using polling for now: new commits are picked up about every minute."
             )
-            webhook_secret_enc = encrypt_value(webhook_secret)
-        except Exception:
-            # Fall back to polling if webhook fails
-            body.tracking_mode = "polling"
+        else:
+            try:
+                import secrets as sec
+                webhook_secret = sec.token_hex(32)
+                webhook_id = await connector.register_webhook(owner, repo_name, webhook_secret)
+                webhook_secret_enc = encrypt_value(webhook_secret)
+            except Exception as e:
+                tracking_mode = "polling"
+                notice = _webhook_failure_notice(e)
 
     repo = GitHubRepo(
         id=str(uuid.uuid4()),
         project_id=project_id,
-        repo_url=body.repo_url,
+        repo_url=repo_url,
         owner=owner,
         repo_name=repo_name,
+        default_branch=branch,
         github_token=encrypt_value(body.github_token),
         webhook_id=webhook_id,
         webhook_secret=webhook_secret_enc,
-        tracking_mode=body.tracking_mode,
+        tracking_mode=tracking_mode,
+        last_commit_sha=head_sha,
         notification_webhook_url=body.notification_webhook_url,
     )
     db.add(repo)
     await db.flush()
 
-    # Discover and enqueue initial ingestion
-    doc_files = await connector.discover_doc_files(owner, repo_name)
     await enqueue_github_initial_ingest(
         repo_id=repo.id,
         project_id=project_id,
@@ -111,9 +166,10 @@ async def connect_repo(
     return {
         "repo_id": repo.id,
         "project_id": project_id,
-        "tracking_mode": body.tracking_mode,
+        "tracking_mode": tracking_mode,
         "doc_files_found": len(doc_files),
         "status": "processing",
+        "notice": notice,
     }
 
 
@@ -129,8 +185,33 @@ async def list_repos(
         )
     )
     repos = result.scalars().all()
-    return [GitHubRepoResponse.model_validate(r) for r in repos]
+    flags = await publish_flags(db, [r.project_id for r in repos])
+    out = []
+    for r in repos:
+        item = GitHubRepoResponse.model_validate(r).model_dump(mode="json")
+        item["project_id"] = r.project_id
+        item["hosted"] = flags[r.project_id]["hosted"]   # published as a hosted chatbot?
+        item["api"] = flags[r.project_id]["api"]         # Plug & Play API enabled?
+        out.append(item)
+    return out
 
+@router.get("/repos/{repo_id}/publish")
+async def get_publish_status(
+    repo_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Is this repository published as a hosted chatbot and/or a Plug & Play API?"""
+    repo, project = await get_owned_github_repo(db, user, repo_id)
+    bot = await db.scalar(select(HostedBot).where(HostedBot.project_id == project.id))
+    return {
+        "project_id": project.id,
+        "hosted": (
+            {"bot_id": project.id, "name": bot.name, "public_url": bot.public_url, "is_active": bot.is_active}
+            if bot else None
+        ),
+        "api": {"enabled": await project_has_api(db, project.id)},
+    }
 
 @router.get("/repos/{repo_id}/status")
 async def get_repo_status(
@@ -177,7 +258,9 @@ async def resync_repo(
 
     github_token = decrypt_value(repo.github_token)
     connector = GitHubConnector(github_token)
-    doc_files = await connector.discover_doc_files(repo.owner, repo.repo_name)
+    info = await connector.check_repo_access(repo.owner, repo.repo_name)
+    branch = info.get("default_branch") or repo.default_branch or "main"
+    doc_files = await connector.discover_doc_files_checked(repo.owner, repo.repo_name, branch)
 
     project.status = "processing"
 
@@ -189,6 +272,7 @@ async def resync_repo(
         repo_name=repo.repo_name,
         doc_files=doc_files,
         github_token=github_token,
+        force=True,
     )
     return {"message": "Re-sync started", "doc_files_found": len(doc_files)}
 
@@ -228,5 +312,17 @@ async def disconnect_repo(
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied")
 
+        # Stop GitHub from calling us (best effort)
+    if repo.webhook_id:
+        try:
+            await GitHubConnector(decrypt_value(repo.github_token)).delete_webhook(
+                repo.owner, repo.repo_name, repo.webhook_id
+            )
+        except Exception:
+            pass
+
+    # The knowledge source is going away, so the chatbot / API built on it go too
+    await detach_publishing(db, project.id)
     await delete_collection(project.namespace_id)
+    await delete_bm25_index(project.namespace_id)
     project.deleted_at = datetime.now(timezone.utc)

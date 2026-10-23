@@ -16,6 +16,8 @@ from app.services.github.connector import GitHubConnector
 from app.workers.jobs import enqueue_github_incremental_ingest
 from sqlalchemy import select
 
+from app.services.github.connector import GitHubConnector, is_doc_path
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("polling_worker")
 
@@ -67,10 +69,8 @@ async def check_repo(repo: GitHubRepo):
 
     # Filter to doc files
     DOC_EXTENSIONS = {".md", ".mdx", ".rst", ".txt"}
-    doc_files = [
-        f for f in all_files
-        if ("." in f and "." + f.rsplit(".", 1)[-1].lower() in DOC_EXTENSIONS)
-    ]
+        # Keep only documentation files (same rule as discovery and webhooks)
+    doc_files = [f for f in all_files if is_doc_path(f)]
 
     async with AsyncSessionLocal() as db:
         project = await db.get(Project, repo.project_id)
