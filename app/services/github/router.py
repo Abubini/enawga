@@ -22,6 +22,8 @@ from app.core.rag.bm25 import delete_bm25_index
 
 from app.core.github_url import parse_repo_url
 
+from app.core.analytics import usage_totals
+
 router = APIRouter()
 
 
@@ -186,12 +188,16 @@ async def list_repos(
     )
     repos = result.scalars().all()
     flags = await publish_flags(db, [r.project_id for r in repos])
+    namespaces = {pid: ns for pid, ns in (await db.execute(
+        select(Project.id, Project.namespace_id).where(Project.id.in_([r.project_id for r in repos])))).all()} if repos else {}
+    usage = await usage_totals(db, list(namespaces.values()))   # tokens used by each repository's project
     out = []
     for r in repos:
         item = GitHubRepoResponse.model_validate(r).model_dump(mode="json")
         item["project_id"] = r.project_id
         item["hosted"] = flags[r.project_id]["hosted"]   # published as a hosted chatbot?
         item["api"] = flags[r.project_id]["api"]         # Plug & Play API enabled?
+        item["tokens_month"] = usage.get(namespaces.get(r.project_id), {}).get("tokens_month", 0)
         out.append(item)
     return out
 

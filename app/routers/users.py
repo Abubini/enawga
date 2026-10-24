@@ -11,6 +11,8 @@ from app.core.auth.dependencies import get_current_active_user
 from app.config import PLAN_LIMITS
 from app.core.github_source import publish_flags
 
+from app.core.analytics import usage_totals
+
 router = APIRouter()
 
 @router.get("/me", response_model=UserResponse)
@@ -77,6 +79,7 @@ async def get_projects(
     )
     projects = result.scalars().all()
     flags = await publish_flags(db, [p.id for p in projects])
+    usage = await usage_totals(db, [p.namespace_id for p in projects])   # tokens used by each project
     repo_ids = {}
     github_ids = [p.id for p in projects if p.type == "github"]
     if github_ids:
@@ -93,6 +96,8 @@ async def get_projects(
             "has_hosted_bot": p.type == "hosted" or flags[p.id]["hosted"],
             "has_api": p.type == "api" or flags[p.id]["api"],
             "repo_id": repo_ids.get(p.id),
+            "tokens_month": usage.get(p.namespace_id, {}).get("tokens_month", 0),
+            "conversations_month": usage.get(p.namespace_id, {}).get("conversations_month", 0),
         }
         for p in projects
     ]

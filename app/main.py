@@ -34,6 +34,8 @@ from app.admin.router import router as admin_router
 # MCP SSE router
 from app.mcp_server.sse_router import router as mcp_router
 
+from app.routers.dashboard import router as dashboard_router
+
 
 from app.middleware.cors import setup_cors, SecurityHeadersMiddleware, RequestIdMiddleware, PublicApiCORSMiddleware
 
@@ -82,6 +84,8 @@ def create_app() -> FastAPI:
 
     # ── Users ─────────────────────────────────────────────────────────────────
     app.include_router(users_router, prefix="/users", tags=["Users"])
+    
+    app.include_router(dashboard_router, prefix="/dashboard", tags=["Dashboard"])
 
     # ── Billing ───────────────────────────────────────────────────────────────
     app.include_router(billing_router, prefix="/billing", tags=["Billing"])

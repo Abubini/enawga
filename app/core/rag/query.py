@@ -14,6 +14,8 @@ from app.core.rag.cache import get_cached_answer, set_cached_answer, is_conversa
 from app.core.rag.smalltalk import classify_smalltalk, strip_leading_social
 from app.core.usage import record_chat_turn
 
+from app.core.rag.markers import NO_ANSWER_MARKER
+
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = 2000
@@ -45,20 +47,56 @@ async def _replay(text: str, size: int = 24) -> AsyncGenerator[str, None]:
         await asyncio.sleep(0.008)
 
 
+async def _strip_no_answer(stream: AsyncGenerator[str, None], ctx: dict) -> AsyncGenerator[str, None]:
+    """
+    The model starts a reply with [[NO_ANSWER]] when the documents did not contain the answer. The user never sees
+    it; it is remembered in ctx so the dashboard can list real knowledge gaps.
+    """
+    buffer = ""
+    decided = False
+    skip_space = False   # after the marker, drop whitespace until the first visible character
+    async for token in stream:
+        if decided:
+            if skip_space:
+                token = token.lstrip()
+                if not token:
+                    continue
+                skip_space = False
+            yield token
+            continue
+        buffer += token
+        head = buffer.lstrip()
+        if len(head) < len(NO_ANSWER_MARKER) and NO_ANSWER_MARKER.startswith(head):
+            continue  # might still turn out to be the marker: keep waiting for more characters
+        decided = True
+        if head.startswith(NO_ANSWER_MARKER):
+            ctx["unanswered"] = True
+            rest = head[len(NO_ANSWER_MARKER):].lstrip()
+            if rest:
+                yield rest
+            else:
+                skip_space = True
+        else:
+            yield buffer
+    if not decided and buffer:
+        yield buffer
+
+
 async def _finalize(ctx: dict, answer: str, completed: bool) -> None:
     tokens = 0 if ctx["cached"] else ctx["usage"].get("tokens", 0)
+    stored = f"{NO_ANSWER_MARKER} {answer}" if ctx["unanswered"] else answer   # analytics reads the marker back
     await record_chat_turn(
         session_id=ctx["session_id"],
         namespace_id=ctx["namespace_id"],
         question=ctx["question"],
-        answer=answer,
+        answer=stored,
         detected_language=ctx["lang"],
         retrieval_score=ctx["score"],
         tokens_used=tokens,
         translation_used=ctx["translation_used"],
         user_id=ctx["user_id"],
     )
-    if completed and ctx["cacheable"] and not ctx["cached"]:
+    if completed and ctx["cacheable"] and not ctx["cached"] and not ctx["unanswered"]:
         await set_cached_answer(ctx["namespace_id"], ctx["cache_text"], answer, score=ctx["score"])
 
 
@@ -110,6 +148,7 @@ async def run_query_pipeline(
         "namespace_id": namespace_id, "session_id": session_id, "user_id": user_id,
         "question": user_message, "lang": lang, "usage": usage, "score": None,
         "translation_used": False, "cached": False, "cacheable": False, "cache_text": None,
+        "unanswered": False,
     }
 
     # ── Small talk (hi, how are you, thanks, bye ...): a warm reply, no document search at all ──
@@ -170,9 +209,12 @@ async def run_query_pipeline(
     )
 
     # Always answer through the model - even with nothing found it replies kindly, in the user's language
-    stream = stream_answer(
-        user_message, top_chunks, history, detected_lang=lang, usage=usage,
-        persona=persona, low_confidence=bool(top_chunks) and not confident,
+    stream = _strip_no_answer(
+        stream_answer(
+            user_message, top_chunks, history, detected_lang=lang, usage=usage,
+            persona=persona, low_confidence=bool(top_chunks) and not confident,
+        ),
+        ctx,
     )
     metadata = {
         "detected_lang": lang,

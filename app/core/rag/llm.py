@@ -3,6 +3,8 @@ from groq import AsyncGroq
 from typing import AsyncGenerator
 from app.config import settings
 
+from app.core.rag.markers import NO_ANSWER_MARKER
+
 client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 
 DEFAULT_NAME = "an AI assistant"
@@ -82,8 +84,11 @@ def _answer_prompt(context_chunks: list[dict], lang: str, persona: dict | None, 
         f"follow-up offer or question (not every time).\n\n"
         f"How to stay accurate:\n"
         f"1. Facts about the subject (prices, dates, policies, names, steps) must come ONLY from the Passages below. Never invent or guess them.\n"
-        f"2. If the Passages do not answer the question, say so kindly and briefly, then offer something useful: ask what "
-        f"they are trying to do, suggest rephrasing, or mention a related topic you can help with. Do not pretend.\n"
+        f"2. If the Passages do not answer the question, begin your reply with the exact text {NO_ANSWER_MARKER} followed by a "
+        f"space (it is removed automatically and never shown to the user), then say so kindly and briefly and offer something "
+        f"useful: ask what they are trying to do, suggest rephrasing, or mention a related topic you can help with. Do not "
+        f"pretend. Use {NO_ANSWER_MARKER} ONLY when you truly could not answer - never when you gave an answer (even a partial "
+        f"one), asked a clarifying question, or answered from the conversation itself.\n"
         f"3. If the question is ambiguous, ask ONE short clarifying question instead of guessing.\n"
         f"4. You can see the conversation so far. Use it to understand follow-ups (\"and the second one?\", \"why?\") and to "
         f"answer questions about the conversation itself (\"what did I just ask?\"). That information is allowed even though "
