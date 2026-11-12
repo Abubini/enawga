@@ -38,10 +38,17 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.9.2
     restart: unless-stopped
+    environment:
+      - QDRANT__STORAGE__PERFORMANCE_OPTIMIZATION=True
     volumes:
       - qdrant_data:/qdrant/storage
     ports:
       - "6333:6333"
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333 && echo -e 'GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q 'HTTP/1.1 200' <&3"]
       interval: 10s
@@ -131,7 +138,7 @@ services:
         app = FastAPI()
 
         print("Loading reranker model...")
-        model = CrossEncoder("mixedbread-ai/mxbai-rerank-large-v1")
+        model = CrossEncoder("BAAI/bge-reranker-v2-m3", max_length=512)
         print("Reranker loaded.")
 
         @app.get("/health")
@@ -161,99 +168,25 @@ services:
     restart: unless-stopped
     volumes:
       - translation_cache:/root/.cache
+      - ./services/translation_server.py:/app/translation_server.py:ro
     ports:
       - "8003:8003"
     environment:
+<<<<<<< HEAD
       - HF_TOKEN==${HF_TOKEN}
+=======
+      - HF_TOKEN=${HF_TOKEN}
+>>>>>>> 678967f (adjusting a cross lingual problem but strill amh doc with eng query not working)
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
-
-        pip install --quiet --no-cache-dir \
-          fastapi \
-          "uvicorn[standard]" \
-          transformers \
-          sentencepiece
-
-        pip install --quiet --no-cache-dir \
-          torch \
-          --index-url https://download.pytorch.org/whl/cpu
-
-        cat > /tmp/translation_server.py <<'PY'
-        import uvicorn
-        import torch
-
-        from fastapi import FastAPI
-        from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-
-        app = FastAPI()
-
-        MODEL_NAME = "facebook/nllb-200-distilled-600M"
-
-        print("Loading NLLB-200 translation model...", flush=True)
-
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-
-        model = AutoModelForSeq2SeqLM.from_pretrained(
-            MODEL_NAME
-        )
-
-        model.eval()
-
-        print("Translation model loaded.", flush=True)
-
-        @app.get("/health")
-        def health():
-            return {"status": "ok"}
-
-        @app.post("/translate")
-        async def translate(body: dict):
-            text = body.get("text", "")
-            src = body.get("source_lang", "amh_Ethi")
-            tgt = body.get("target_lang", "eng_Latn")
-
-            if not text:
-                return {"translated_text": ""}
-
-            tokenizer.src_lang = src
-
-            inputs = tokenizer(
-                text,
-                return_tensors="pt",
-                truncation=True,
-                max_length=512
-            )
-
-            forced_bos_token_id = tokenizer.convert_tokens_to_ids(tgt)
-
-            with torch.no_grad():
-                generated_tokens = model.generate(
-                    **inputs,
-                    forced_bos_token_id=forced_bos_token_id,
-                    max_length=512
-                )
-
-            translated_text = tokenizer.batch_decode(
-                generated_tokens,
-                skip_special_tokens=True
-            )[0]
-
-            return {
-                "translated_text": translated_text
-            }
-
-        if __name__ == "__main__":
-            uvicorn.run(
-                app,
-                host="0.0.0.0",
-                port=8003
-            )
-        PY
-
+        pip install --quiet --no-cache-dir fastapi "uvicorn[standard]" transformers sentencepiece
+        pip install --quiet --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
         echo "Starting translation server..."
-        python -u /tmp/translation_server.py
+        python -u /app/translation_server.py
+    # (keep your existing healthcheck block here)
 
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health', timeout=5)"]

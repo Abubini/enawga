@@ -146,11 +146,91 @@ async def process_github_job(job: dict):
         await _github_incremental_ingest(data)
 
 
-async def _github_initial_ingest(data: dict):
-    from app.services.github.connector import GitHubConnector
-    from app.core.rag.ingestion import ingest_document
-    from app.core.db.models import GitHubDocFile, GitHubChunk
+async def _remove_github_file(namespace_id: str, repo_id: str, file_path: str) -> None:
+    """A doc file no longer exists in the repo: remove it from the search index and from our records."""
+    from sqlalchemy import delete
+    from app.core.db.models import GitHubDocFile
+    from app.core.rag.vector_store import delete_points_by_source
+    from app.core.rag.bm25 import rebuild_bm25_from_qdrant
+
+    await delete_points_by_source(namespace_id, file_path)
+    await rebuild_bm25_from_qdrant(namespace_id)
+    async with AsyncSessionLocal() as db:
+        await db.execute(delete(GitHubDocFile).where(GitHubDocFile.repo_id == repo_id, GitHubDocFile.file_path == file_path))
+        await db.commit()
+
+
+async def _sync_github_file(
+    connector, *, repo_id: str, namespace_id: str, project_id: str, owner: str, repo_name: str,
+    file_path: str, ref: str | None = None, force: bool = False,
+) -> str:
+    """
+    Bring ONE doc file up to date in the index. Returns 'indexed', 'unchanged' or 'removed'.
+    The new version is indexed first and the old vectors are removed afterwards, so the chatbot keeps answering
+    during an update and never shows duplicated or outdated passages.
+    """
     import uuid
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from app.core.db.models import GitHubDocFile
+    from app.core.rag.ingestion import ingest_document
+    from app.core.rag.vector_store import delete_stale_points
+    from app.core.rag.bm25 import rebuild_bm25_from_qdrant
+
+    async with AsyncSessionLocal() as db:
+        row = await db.scalar(select(GitHubDocFile).where(
+            GitHubDocFile.repo_id == repo_id, GitHubDocFile.file_path == file_path))
+
+    try:
+        content_str, sha = await connector.get_file_content(owner, repo_name, file_path, ref=ref)
+    except HTTPException as e:
+        if e.status_code != 404:
+            raise
+        # 404 can mean "file deleted" OR "repo/token no longer reachable". Only remove when the repo is reachable.
+        await connector.get_repo(owner, repo_name)   # raises if the repo itself is the problem -> nothing is removed
+        await _remove_github_file(namespace_id, repo_id, file_path)
+        return "removed"
+
+    if not content_str.strip():
+        return "unchanged"
+    if row and row.current_sha == sha and not force:
+        return "unchanged"
+
+    ext = "." + file_path.rsplit(".", 1)[-1].lower()
+    mime = "text/markdown" if ext in (".md", ".mdx") else "text/plain"
+    document_id = str(uuid.uuid4())
+
+    chunk_count = await ingest_document(
+        file_bytes=content_str.encode("utf-8"),
+        filename=file_path,
+        mime_type=mime,
+        document_id=document_id,
+        namespace_id=namespace_id,
+        project_id=project_id,
+    )
+    await delete_stale_points(namespace_id, file_path, keep_document_id=document_id)
+    await rebuild_bm25_from_qdrant(namespace_id)
+
+    async with AsyncSessionLocal() as db:
+        existing = await db.scalar(select(GitHubDocFile).where(
+            GitHubDocFile.repo_id == repo_id, GitHubDocFile.file_path == file_path))
+        if existing:
+            existing.current_sha = sha
+            existing.chunk_count = chunk_count
+            existing.last_indexed_at = datetime.now(timezone.utc)
+        else:
+            db.add(GitHubDocFile(
+                id=str(uuid.uuid4()), repo_id=repo_id, file_path=file_path, current_sha=sha, chunk_count=chunk_count,
+            ))
+        await db.commit()
+    return "indexed"
+
+
+async def _github_initial_ingest(data: dict):
+    """Full sync: index new/changed docs, skip unchanged ones, and drop docs that no longer exist in the repo."""
+    from sqlalchemy import select
+    from app.services.github.connector import GitHubConnector
+    from app.core.db.models import GitHubDocFile
 
     repo_id = data["repo_id"]
     namespace_id = data["namespace_id"]
@@ -158,116 +238,54 @@ async def _github_initial_ingest(data: dict):
     owner = data["owner"]
     repo_name = data["repo_name"]
     doc_files = data["doc_files"]
-    github_token = data["github_token"]
+    force = bool(data.get("force", False))   # "Force full re-sync" re-indexes even unchanged files
 
-    connector = GitHubConnector(github_token)
+    connector = GitHubConnector(data["github_token"])
+    stats = {"indexed": 0, "unchanged": 0, "removed": 0, "failed": 0}
+
+    async with AsyncSessionLocal() as db:
+        known = {r.file_path for r in (await db.execute(
+            select(GitHubDocFile).where(GitHubDocFile.repo_id == repo_id))).scalars().all()}
+    for file_path in known - set(doc_files):
+        try:
+            await _remove_github_file(namespace_id, repo_id, file_path)
+            stats["removed"] += 1
+        except Exception as e:
+            logger.error(f"Failed to remove {file_path}: {e}")
 
     for file_path in doc_files:
         try:
-            content_str, sha = await connector.get_file_content(owner, repo_name, file_path)
-            content_bytes = content_str.encode("utf-8")
-            ext = "." + file_path.rsplit(".", 1)[-1].lower()
-            mime = "text/markdown" if ext in (".md", ".mdx") else "text/plain"
-            doc_id = str(uuid.uuid4())
-
-            chunk_count = await ingest_document(
-                file_bytes=content_bytes,
-                filename=file_path,
-                mime_type=mime,
-                document_id=doc_id,
-                namespace_id=namespace_id,
-                project_id=project_id,
+            result = await _sync_github_file(
+                connector, repo_id=repo_id, namespace_id=namespace_id, project_id=project_id,
+                owner=owner, repo_name=repo_name, file_path=file_path, force=force,
             )
-
-            async with AsyncSessionLocal() as db:
-                existing = await db.scalar(
-                    __import__("sqlalchemy", fromlist=["select"]).select(GitHubDocFile).where(
-                        GitHubDocFile.repo_id == repo_id,
-                        GitHubDocFile.file_path == file_path,
-                    )
-                )
-                if existing:
-                    existing.current_sha = sha
-                    existing.chunk_count = chunk_count
-                    existing.last_indexed_at = datetime.now(timezone.utc)
-                else:
-                    doc_file = GitHubDocFile(
-                        id=str(uuid.uuid4()),
-                        repo_id=repo_id,
-                        file_path=file_path,
-                        current_sha=sha,
-                        chunk_count=chunk_count,
-                    )
-                    db.add(doc_file)
-                await db.commit()
-            logger.info(f"GitHub indexed: {file_path} ({chunk_count} chunks)")
+            stats[result] += 1
         except Exception as e:
+            stats["failed"] += 1
             logger.error(f"Failed to index {file_path}: {e}")
 
-    # Mark project as ready
+    logger.info(f"GitHub sync {owner}/{repo_name}: {stats}")
+
+    # Only call it failed when files existed and NONE of them could be indexed
+    nothing_worked = stats["failed"] > 0 and (stats["indexed"] + stats["unchanged"]) == 0
     async with AsyncSessionLocal() as db:
         project = await db.get(Project, project_id)
         if project:
-            project.status = "ready"
+            project.status = "failed" if nothing_worked else "ready"
         await db.commit()
 
 
 async def _github_incremental_ingest(data: dict):
+    """A push happened: update only the changed doc files (a file that was deleted is removed from the index)."""
     from app.services.github.connector import GitHubConnector
-    from app.core.rag.ingestion import ingest_document
-    from app.core.db.models import GitHubDocFile
-    from sqlalchemy import select
 
-    repo_id = data["repo_id"]
-    namespace_id = data["namespace_id"]
-    project_id = data["project_id"]
-    owner = data["owner"]
-    repo_name = data["repo_name"]
-    changed_files = data["changed_doc_files"]
-    commit_sha = data["commit_sha"]
-    github_token = data["github_token"]
-
-    connector = GitHubConnector(github_token)
-
-    for file_path in changed_files:
+    connector = GitHubConnector(data["github_token"])
+    for file_path in data["changed_doc_files"]:
         try:
-            content_str, sha = await connector.get_file_content(owner, repo_name, file_path, ref=commit_sha)
-            content_bytes = content_str.encode("utf-8")
-            ext = "." + file_path.rsplit(".", 1)[-1].lower()
-            mime = "text/markdown" if ext in (".md", ".mdx") else "text/plain"
-            import uuid
-            doc_id = str(uuid.uuid4())
-
-            chunk_count = await ingest_document(
-                file_bytes=content_bytes,
-                filename=file_path,
-                mime_type=mime,
-                document_id=doc_id,
-                namespace_id=namespace_id,
-                project_id=project_id,
+            await _sync_github_file(
+                connector, repo_id=data["repo_id"], namespace_id=data["namespace_id"], project_id=data["project_id"],
+                owner=data["owner"], repo_name=data["repo_name"], file_path=file_path, ref=data["commit_sha"],
             )
-
-            async with AsyncSessionLocal() as db:
-                existing = await db.scalar(
-                    select(GitHubDocFile).where(
-                        GitHubDocFile.repo_id == repo_id,
-                        GitHubDocFile.file_path == file_path,
-                    )
-                )
-                if existing:
-                    existing.current_sha = sha
-                    existing.chunk_count = chunk_count
-                    existing.last_indexed_at = datetime.now(timezone.utc)
-                else:
-                    new_doc = GitHubDocFile(
-                        id=str(uuid.uuid4()),
-                        repo_id=repo_id,
-                        file_path=file_path,
-                        current_sha=sha,
-                        chunk_count=chunk_count,
-                    )
-                    db.add(new_doc)
-                await db.commit()
         except Exception as e:
             logger.error(f"Incremental ingest failed for {file_path}: {e}")
 

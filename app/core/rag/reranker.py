@@ -1,41 +1,104 @@
-"""mxbai-rerank-large-v1 cross-encoder reranker — self-hosted on GPU instance."""
-import httpx
+"""Cross-encoder reranker client (multilingual BAAI/bge-reranker-v2-m3, self-hosted)."""
 import logging
+
+import httpx
+
 from app.config import settings
+from app.core.rag.language import detect_language
 
 logger = logging.getLogger(__name__)
-CONFIDENCE_THRESHOLD = 0.35
+
+CONFIDENCE_THRESHOLD = 0.35        # same-language, well-supported languages
+WEAK_THRESHOLD = 0.2               # cross-language or lower-resource pairs (scores are naturally lower)
+MAX_RERANK_CANDIDATES = 24
+
+# Languages the models are strong in. EVERY other language (known or not) is treated as "weak" automatically,
+# so nothing has to be listed to make a new language work.
+HIGH_RESOURCE = {
+    "en", "es", "fr", "de", "it", "pt", "nl", "ru", "zh", "ja", "ko", "ar", "tr", "pl", "vi", "id", "hi",
+    "uk", "sv", "cs", "ro", "el", "fa", "he", "th", "fi",
+}
+BLEND = 0.3
 
 
-async def rerank(query: str, chunks: list[dict], top_n: int = 5) -> list[dict]:
-    """Re-rank chunks using mxbai-rerank. Returns top_n chunks with relevance scores."""
+def chunk_language(chunk: dict) -> str:
+    """Language of a passage, worked out from its text (the stored label can be wrong for older documents)."""
+    if "_lang" not in chunk:
+        chunk["_lang"] = detect_language(chunk.get("text", "")[:400])[0]
+    return chunk["_lang"]
+
+
+def _variant_for(variants: dict[str, str], lang: str) -> str | None:
+    """The translation of the question into `lang` (keys look like 'am' or 'am#ti')."""
+    for key, text in variants.items():
+        if key.split("#")[0] == lang:
+            return text
+    return None
+
+
+def confidence_threshold(query_lang: str, chunks: list[dict]) -> float:
+    top_lang = chunks[0].get("_lang") if chunks else None
+    weak = query_lang not in HIGH_RESOURCE or (
+        top_lang is not None and (top_lang not in HIGH_RESOURCE or top_lang != query_lang)
+    )
+    return WEAK_THRESHOLD if weak else CONFIDENCE_THRESHOLD
+
+
+async def rerank(
+    query: str, chunks: list[dict], top_n: int = 5,
+    query_variants: dict[str, str] | None = None, query_lang: str = "en",
+) -> list[dict]:
+    """
+    Order passages by how well they answer the question.
+    Every passage is scored against the question AS THE USER WROTE IT and against the translation into the passage's
+    language (when there is one); the BETTER score counts. A bad machine translation can no longer hide a good
+    passage, and a model that reads the original language directly (bge-reranker-v2-m3 does) is always used.
+    """
     if not chunks:
         return []
+    chunks = chunks[:MAX_RERANK_CANDIDATES]
 
-    pairs = [[query, chunk["text"]] for chunk in chunks]
+    variants = query_variants or {query_lang: query}
+    languages = [chunk_language(chunk) for chunk in chunks]
+
+    pairs, owner = [], []
+    for i, (chunk, lang) in enumerate(zip(chunks, languages)):
+        texts = [query]
+        local = _variant_for(variants, lang)
+        if local and local != query:
+            texts.append(local)
+        for text in texts:
+            pairs.append([text, chunk["text"]])
+            owner.append(i)
+
+    max_rrf = max((c.get("rrf_score", 0.0) for c in chunks), default=0.0) or 1.0
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            response = await client.post(
-                f"{settings.RERANKER_SERVICE_URL}/rerank",
-                json={"pairs": pairs},
-            )
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(f"{settings.RERANKER_SERVICE_URL}/rerank", json={"pairs": pairs})
             response.raise_for_status()
-            data = response.json()
-            scores = data["scores"]  # list of float relevance scores
+            raw_scores = response.json()["scores"]
     except Exception as e:
-        logger.error(f"Reranker service failed: {e}. Using RRF scores.")
-        # Fallback: use rrf_score as relevance
-        for chunk in chunks:
-            chunk["relevance_score"] = chunk.get("rrf_score", 0.0)
-        return sorted(chunks, key=lambda x: x["relevance_score"], reverse=True)[:top_n]
+        logger.error(f"Reranker service failed: {e}. Using the vector/keyword ranking.")
+        ranked = [{**c, "relevance_score": 0.3 * c.get("rrf_score", 0.0) / max_rrf} for c in chunks]
+        return sorted(ranked, key=lambda x: x["relevance_score"], reverse=True)[:top_n]
 
-    scored_chunks = []
-    for chunk, score in zip(chunks, scores):
-        scored_chunks.append({**chunk, "relevance_score": float(score)})
+    best = [0.0] * len(chunks)
+    for i, score in zip(owner, raw_scores):
+        best[i] = max(best[i], float(score))
 
-    scored_chunks.sort(key=lambda x: x["relevance_score"], reverse=True)
-    return scored_chunks[:top_n]
+    scored = []
+    for chunk, lang, score in zip(chunks, languages, best):
+        rrf_norm = chunk.get("rrf_score", 0.0) / max_rrf
+        weak_pair = query_lang not in HIGH_RESOURCE or lang not in HIGH_RESOURCE or lang != query_lang
+        weight = BLEND if weak_pair else 0.0
+        scored.append({
+            **chunk,
+            "rerank_score": score,
+            "relevance_score": (1 - weight) * score + weight * rrf_norm,
+        })
+    scored.sort(key=lambda x: x["relevance_score"], reverse=True)
+    return scored[:top_n]
 
 
 def get_top_score(reranked: list[dict]) -> float:

@@ -6,15 +6,17 @@ from typing import AsyncGenerator
 from fastapi import HTTPException
 
 from app.core.rag.llm import rewrite_query_checked, stream_answer, stream_smalltalk
-from app.core.rag.language import detect_language
+from app.core.rag.language import detect_language, detect_language_candidates
 from app.core.rag.retrieval import hybrid_retrieve
-from app.core.rag.reranker import rerank, get_top_score, CONFIDENCE_THRESHOLD
+from app.core.rag.reranker import rerank, get_top_score, confidence_threshold
 from app.core.rag.translator import translate_to_english
 from app.core.rag.cache import get_cached_answer, set_cached_answer, is_conversation_dependent
 from app.core.rag.smalltalk import classify_smalltalk, strip_leading_social
 from app.core.usage import record_chat_turn
 
 from app.core.rag.markers import NO_ANSWER_MARKER
+
+from app.core.rag.retrieval import cross_lingual_retrieve
 
 logger = logging.getLogger(__name__)
 
@@ -137,11 +139,14 @@ async def run_query_pipeline(
     history = _clean_history(chat_history)
 
     # Language: short follow-ups like "why?" are unreliable, so reuse the language of the previous user message
+        # Language: short follow-ups like "why?" are unreliable, so reuse the language of the previous user message
     lang, lang_conf = detect_language(user_message)
+    source_langs = [code for code, _ in detect_language_candidates(user_message)]
     if history and lang_conf < 0.6:
         previous_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), None)
         if previous_user:
             lang, _ = detect_language(previous_user)
+            source_langs = [code for code, _ in detect_language_candidates(previous_user)]
 
     usage = {"tokens": 0}
     ctx = {
@@ -185,27 +190,30 @@ async def run_query_pipeline(
             ctx.update(cached=True, score=hit.get("score"))
             return _tracked(_replay(hit["answer"]), ctx), {"detected_lang": lang, "cached": True}
 
-    # ── Full pipeline ──
-    candidates = await hybrid_retrieve(namespace_id, rewritten, lang=lang)
-    top_chunks = await rerank(rewritten, candidates, top_n=5)
+        # ── Full pipeline ──
+    candidates, variants = await cross_lingual_retrieve(namespace_id, rewritten, lang, source_langs=source_langs)
+    top_chunks = await rerank(rewritten, candidates, top_n=5, query_variants=variants, query_lang=lang)
     top_score = get_top_score(top_chunks)
+    translation_used = len(variants) > 1   # the question was also searched in another language
 
-    translation_used = False
-    if top_chunks and top_score < CONFIDENCE_THRESHOLD and lang != "en":
-        en_query = await translate_to_english(rewritten, lang)
-        if en_query:
-            en_candidates = await hybrid_retrieve(namespace_id, en_query, lang="en")
-            en_chunks = await rerank(en_query, en_candidates, top_n=5)
-            en_score = get_top_score(en_chunks)
-            if en_score > top_score:
-                top_chunks, top_score, translation_used = en_chunks, en_score, True
-
-    confident = bool(top_chunks) and top_score >= CONFIDENCE_THRESHOLD
+    confident = bool(top_chunks) and top_score >= confidence_threshold(lang, top_chunks)
     ctx.update(
         score=top_score,
         translation_used=translation_used,
         cache_text=cache_text,
         cacheable=bool(cache_text) and confident,
+    )
+
+    # An English version of the question helps the answering model when the user writes in a language it reads poorly
+    english_hint = variants.get("en") if lang != "en" else None
+
+    # Always answer through the model - even with nothing found it replies kindly, in the user's language
+    stream = _strip_no_answer(
+        stream_answer(
+            user_message, top_chunks, history, detected_lang=lang, usage=usage,
+            persona=persona, low_confidence=bool(top_chunks) and not confident, question_hint=english_hint,
+        ),
+        ctx,
     )
 
     # Always answer through the model - even with nothing found it replies kindly, in the user's language

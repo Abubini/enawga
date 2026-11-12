@@ -5,6 +5,8 @@ from app.config import settings
 
 from app.core.rag.markers import NO_ANSWER_MARKER
 
+from app.core.rag.langs import language_name
+
 client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 
 DEFAULT_NAME = "an AI assistant"
@@ -60,7 +62,9 @@ async def _stream(
 
 # ── Answers grounded in the documents ─────────────────────────────────────────
 
-def _answer_prompt(context_chunks: list[dict], lang: str, persona: dict | None, low_confidence: bool) -> str:
+def _answer_prompt(
+    context_chunks: list[dict], lang: str, persona: dict | None, low_confidence: bool, question_hint: str | None = None,
+) -> str:
     if context_chunks:
         passages = "\n---\n".join(chunk["text"] for chunk in context_chunks)
     else:
@@ -70,10 +74,18 @@ def _answer_prompt(context_chunks: list[dict], lang: str, persona: dict | None, 
         "otherwise follow rule 2.\n"
         if low_confidence else ""
     )
+    hint_note = (
+        f"\nFor your understanding only, a machine translation of the user's question into English (it may be "
+        f"imperfect, the user's own wording is what counts): {question_hint}\n"
+        if question_hint else ""
+    )
     return (
         f"You are {_persona_name(persona)}, a warm, friendly and knowledgeable assistant who helps people with "
         f"questions about the documents you have been given. Talk like a kind, capable person - not like a search engine.\n\n"
-        f"Language: reply in the same language as the user's latest message (detected: {lang}).\n\n"
+        f"Language: reply in the same language AND script as the user's latest message. (Automatic detection guessed "
+        f"{language_name(lang)}, but it can be wrong for related languages, so trust the message itself.)\n"
+        f"The Passages may be written in a different language than the question. That is normal: read them, understand "
+        f"them, and answer in the user's language. A language difference is NEVER a reason to say you have no information.\n\n"
         f"How to sound:\n"
         f"- Natural and conversational, in short paragraphs. Never say \"according to the context/passages/documents\" - just answer.\n"
         f"- Respond to the person, not only the question. If they also say hello or thanks, acknowledge it in a few words first. "
@@ -93,7 +105,7 @@ def _answer_prompt(context_chunks: list[dict], lang: str, persona: dict | None, 
         f"4. You can see the conversation so far. Use it to understand follow-ups (\"and the second one?\", \"why?\") and to "
         f"answer questions about the conversation itself (\"what did I just ask?\"). That information is allowed even though "
         f"it is not in the Passages.\n"
-        f"{weak_note}\n"
+        f"{weak_note}{hint_note}\n"
         f"Passages:\n{passages}"
     )
 
@@ -106,8 +118,12 @@ async def stream_answer(
     usage: dict | None = None,
     persona: dict | None = None,
     low_confidence: bool = False,
+    question_hint: str | None = None,
 ) -> AsyncGenerator[str, None]:
-    messages = [{"role": "system", "content": _answer_prompt(context_chunks, detected_lang, persona, low_confidence)}]
+    messages = [{
+        "role": "system",
+        "content": _answer_prompt(context_chunks, detected_lang, persona, low_confidence, question_hint),
+    }]
     messages.extend(chat_history)
     messages.append({"role": "user", "content": user_message})
     async for token in _stream(messages, model=settings.GROQ_MODEL, usage=usage, temperature=0.3):

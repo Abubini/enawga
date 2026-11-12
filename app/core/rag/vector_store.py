@@ -7,8 +7,12 @@ from qdrant_client.models import (
 from app.config import settings
 from app.core.rag.cache import bump_namespace_version
 
+import logging
+
+
 _client: AsyncQdrantClient | None = None
 
+logger = logging.getLogger(__name__)
 
 def get_qdrant_client() -> AsyncQdrantClient:
     global _client
@@ -71,27 +75,50 @@ async def upsert_chunks(namespace_id: str, chunks: list[dict], embeddings: list[
 async def search_vectors(namespace_id: str, query_vector: list[float], top_k: int = 20) -> list[dict]:
     client = get_qdrant_client()
     try:
-        results = await client.search(
-            collection_name=namespace_id,
-            query_vector=query_vector,
-            limit=top_k,
-            with_payload=True,
-        )
-        return [
-            {
-                "id": str(r.id),
-                "text": r.payload.get("text", ""),
-                "score": r.score,
-                "source_file": r.payload.get("source_file", ""),
-                "page": r.payload.get("page", 1),
-                "lang": r.payload.get("lang", "en"),
-                "payload": r.payload,
-            }
-            for r in results
-        ]
-    except Exception:
+        if hasattr(client, "query_points"):
+            # current qdrant-client: search() was removed, so the old call silently returned [] and vector search was dead
+            response = await client.query_points(
+                collection_name=namespace_id, query=query_vector, limit=top_k, with_payload=True
+            )
+            results = response.points
+        else:
+            results = await client.search(
+                collection_name=namespace_id, query_vector=query_vector, limit=top_k, with_payload=True
+            )
+    except Exception as e:
+        logger.error(f"Vector search failed for {namespace_id}: {e}")   # never fail silently again
         return []
+    return [
+        {
+            "id": str(r.id),
+            "text": (r.payload or {}).get("text", ""),
+            "score": r.score,
+            "source_file": (r.payload or {}).get("source_file", ""),
+            "page": (r.payload or {}).get("page", 1),
+            "lang": (r.payload or {}).get("lang", "en"),
+            "payload": r.payload,
+        }
+        for r in results
+    ]
 
+
+async def sample_chunk_texts(namespace_id: str, limit: int = 600) -> list[str]:
+    """A sample of the chunk texts of a project (used to find out which languages its documents are written in)."""
+    client = get_qdrant_client()
+    texts: list[str] = []
+    offset = None
+    try:
+        while len(texts) < limit:
+            points, offset = await client.scroll(
+                collection_name=namespace_id, limit=min(256, limit - len(texts)), offset=offset,
+                with_payload=["text"], with_vectors=False,
+            )
+            texts.extend((p.payload or {}).get("text", "") for p in points)
+            if offset is None:
+                break
+    except Exception as e:
+        logger.warning(f"Could not sample chunks of {namespace_id}: {e}")
+    return texts
 
 async def delete_points(namespace_id: str, point_ids: list[str]) -> None:
     client = get_qdrant_client()

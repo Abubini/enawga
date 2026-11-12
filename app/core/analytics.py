@@ -14,23 +14,13 @@ from app.core.rag.reranker import CONFIDENCE_THRESHOLD
 from app.core.rag.markers import is_unanswered, clean_answer
 from app.core.rag.smalltalk import classify_smalltalk
 
+from app.core.rag.langs import language_name
+
 FAQ_MIN_ALLOWED = 10        # a question must be asked at least this often to ever count as "frequently asked"
 FAQ_DEFAULT_MIN = 25        # default: it has to be asked a LOT, not just a few times
 FAQ_DEFAULT_DAYS = 90
 FAQ_MAX_ROWS = 100_000      # safety cap on how many conversations are scanned
 
-
-LANGUAGE_NAMES = {
-    "en": "English", "am": "Amharic", "om": "Oromo", "ti": "Tigrinya", "so": "Somali", "sw": "Swahili", "ar": "Arabic",
-    "fr": "French", "es": "Spanish", "de": "German", "it": "Italian", "pt": "Portuguese", "ru": "Russian",
-    "zh": "Chinese", "hi": "Hindi", "tr": "Turkish", "ja": "Japanese", "ko": "Korean", "nl": "Dutch",
-}
-
-
-def language_name(code: str | None) -> str:
-    if not code or code == "unknown":
-        return "Unknown"
-    return LANGUAGE_NAMES.get(code.lower(), code.upper())
 
 
 def snippet(text: str | None, size: int = 160) -> str:

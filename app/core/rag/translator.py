@@ -1,30 +1,79 @@
-"""NLLB-200 translation service — self-hosted on GPU instance."""
-import httpx
+"""Client for the NLLB-200 translation service (any language -> any language)."""
 import asyncio
+import hashlib
 import logging
+import time
+
+import httpx
+
 from app.config import settings
+from app.core.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
-TRANSLATION_TIMEOUT = 2.0
+
+TRANSLATION_TIMEOUT = 15.0        # NLLB on CPU can need several seconds, especially for the first request
+CACHE_TTL_SECONDS = 7 * 24 * 3600  # the same question is translated once, not on every ask
+BREAKER_SECONDS = 30              # after a failure, skip translation briefly instead of making every user wait
+
+_down_until = 0.0
+_unsupported: set[tuple[str, str]] = set()
 
 
-async def translate_to_english(text: str, source_lang: str) -> str | None:
-    """Translate text to English using NLLB-200. Returns None on timeout/failure."""
+async def translate_text(text: str, source_lang: str, target_lang: str = "en") -> str | None:
+    """
+    Translate `text` between two languages (ISO codes such as 'am', 'ti', 'om', 'en').
+    Returns None when it is not possible (same language, unsupported pair, service down) - callers then simply
+    carry on with the original text.
+    """
+    global _down_until
+    text = (text or "").strip()
+    if not text or not source_lang or source_lang == target_lang:
+        return None
+    if (source_lang, target_lang) in _unsupported:
+        return None
+
+    key = "tr:" + hashlib.sha256(f"{source_lang}|{target_lang}|{text}".encode()).hexdigest()
+    try:
+        redis = await get_redis()
+        cached = await redis.get(key)
+        if cached:
+            return cached
+    except Exception:
+        redis = None
+
+    if time.monotonic() < _down_until:
+        return None   # the service failed a moment ago
+
     try:
         async with httpx.AsyncClient(timeout=TRANSLATION_TIMEOUT) as client:
             response = await client.post(
                 f"{settings.TRANSLATION_SERVICE_URL}/translate",
-                json={
-                    "text": text,
-                    "source_lang": source_lang,
-                    "target_lang": "en",
-                },
+                json={"text": text, "source_lang": source_lang, "target_lang": target_lang},
             )
-            response.raise_for_status()
-            return response.json()["translated_text"]
-    except asyncio.TimeoutError:
-        logger.warning("Translation service timed out (>2s)")
+        if response.status_code == 400:
+            _unsupported.add((source_lang, target_lang))
+            logger.warning(f"Translation {source_lang}->{target_lang} is not supported by the service")
+            return None
+        response.raise_for_status()
+        translated = (response.json().get("translated_text") or "").strip()
+    except (httpx.TimeoutException, httpx.ConnectError, asyncio.TimeoutError) as e:
+        _down_until = time.monotonic() + BREAKER_SECONDS
+        logger.warning(f"Translation service unavailable ({type(e).__name__}); skipping translation for {BREAKER_SECONDS}s")
         return None
     except Exception as e:
         logger.error(f"Translation failed: {e}")
         return None
+
+    if not translated:
+        return None
+    if redis is not None:
+        try:
+            await redis.set(key, translated, ex=CACHE_TTL_SECONDS)
+        except Exception:
+            pass
+    return translated
+
+
+async def translate_to_english(text: str, source_lang: str) -> str | None:
+    """Kept for existing callers (e.g. the MCP server)."""
+    return await translate_text(text, source_lang, "en")
