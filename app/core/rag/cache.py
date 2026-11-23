@@ -7,6 +7,8 @@ import unicodedata
 
 from app.core.redis_client import get_redis
 
+from app.core import observability as obs
+
 logger = logging.getLogger(__name__)
 
 ANSWER_TTL_SECONDS = 6 * 3600  # safety net; the version bump below is the real invalidation
@@ -54,7 +56,7 @@ async def _key(namespace_id: str, question: str) -> str:
     digest = hashlib.sha256(f"{namespace_id}|{version}|{normalize_question(question)}".encode()).hexdigest()
     return f"rag:ans:{digest}"
 
-
+@obs.traced("cache_lookup")
 async def get_cached_answer(namespace_id: str, question: str) -> dict | None:
     if not normalize_question(question):
         return None

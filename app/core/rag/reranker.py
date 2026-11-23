@@ -6,6 +6,8 @@ import httpx
 from app.config import settings
 from app.core.rag.language import detect_language
 
+from app.core import observability as obs
+
 logger = logging.getLogger(__name__)
 
 CONFIDENCE_THRESHOLD = 0.35        # same-language, well-supported languages
@@ -43,7 +45,7 @@ def confidence_threshold(query_lang: str, chunks: list[dict]) -> float:
     )
     return WEAK_THRESHOLD if weak else CONFIDENCE_THRESHOLD
 
-
+@obs.traced("rerank")
 async def rerank(
     query: str, chunks: list[dict], top_n: int = 5,
     query_variants: dict[str, str] | None = None, query_lang: str = "en",
@@ -72,6 +74,7 @@ async def rerank(
             owner.append(i)
 
     max_rrf = max((c.get("rrf_score", 0.0) for c in chunks), default=0.0) or 1.0
+    obs.annotate(candidates=len(chunks), pairs_scored=len(pairs))
 
     try:
         async with httpx.AsyncClient(timeout=30) as client:
@@ -80,6 +83,7 @@ async def rerank(
             raw_scores = response.json()["scores"]
     except Exception as e:
         logger.error(f"Reranker service failed: {e}. Using the vector/keyword ranking.")
+        obs.annotate(reranker_fallback=True, reranker_error=f"{type(e).__name__}: {str(e)[:200]}")
         ranked = [{**c, "relevance_score": 0.3 * c.get("rrf_score", 0.0) / max_rrf} for c in chunks]
         return sorted(ranked, key=lambda x: x["relevance_score"], reverse=True)[:top_n]
 

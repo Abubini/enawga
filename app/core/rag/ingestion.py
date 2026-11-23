@@ -1,5 +1,8 @@
-"""Orchestrates the full document ingestion pipeline."""
+"""Orchestrates the full document ingestion pipeline (traced in LangSmith: one run per stage)."""
 import logging
+from collections import Counter
+
+from app.core import observability as obs
 from app.core.rag.parser import parse_document
 from app.core.rag.chunker import chunk_sections
 from app.core.rag.language import detect_language
@@ -22,6 +25,7 @@ async def _update_progress(document_id: str, stage: str, pct: int):
         pass
 
 
+@obs.traced("ingest_document", root=True, project=obs.PROJECT_INGEST, tags=["ingest"])
 async def ingest_document(
     file_bytes: bytes,
     filename: str,
@@ -37,35 +41,57 @@ async def ingest_document(
     await _update_progress(document_id, "parsing", 10)
 
     # 1. Parse
-    sections = parse_document(file_bytes, filename, mime_type)
+    with obs.span("parse", inputs={"filename": filename, "mime_type": mime_type, "bytes": len(file_bytes)}) as sp:
+        sections = parse_document(file_bytes, filename, mime_type)
+        sp.output(sections=len(sections), chars=sum(len(s.get("text") or "") for s in sections))
+        if not sections:
+            sp.meta(warning="no_text_extracted")   # e.g. a scanned PDF: ingestion would 'succeed' with 0 chunks
     logger.info(f"[{document_id}] Parsed {len(sections)} sections from {filename}")
 
     await _update_progress(document_id, "chunking", 25)
 
     # 2. Chunk
-    chunks = chunk_sections(sections, document_id)
+    with obs.span("chunk", inputs={"sections": len(sections)}) as sp:
+        chunks = chunk_sections(sections, document_id)
+        sizes = [len(c["text"]) for c in chunks]
+        sp.output(
+            chunks=len(chunks),
+            avg_chars=round(sum(sizes) / len(sizes)) if sizes else 0,
+            max_chars=max(sizes, default=0),
+        )
     logger.info(f"[{document_id}] Created {len(chunks)} chunks")
 
     await _update_progress(document_id, "detecting_language", 35)
 
     # 3. Language detection per chunk
-    for chunk in chunks:
-        lang, conf = detect_language(chunk["text"])
-        chunk["lang"] = lang
-        chunk["lang_confidence"] = conf
+    with obs.span("detect_language", inputs={"chunks": len(chunks)}) as sp:
+        for chunk in chunks:
+            lang, conf = detect_language(chunk["text"])
+            chunk["lang"] = lang
+            chunk["lang_confidence"] = conf
+        sp.output(
+            languages=dict(Counter(c["lang"] for c in chunks)),
+            low_confidence=sum(1 for c in chunks if c["lang_confidence"] < 0.5),
+        )
 
     await _update_progress(document_id, "embedding", 50)
 
     # 4. Embed in batches
     texts = [chunk["text"] for chunk in chunks]
-    embeddings = await embed_texts(texts)
+    with obs.span("embed", inputs={"texts": len(texts)}) as sp:
+        embeddings = await embed_texts(texts)
+        sp.output(vectors=len(embeddings), dim=len(embeddings[0]) if embeddings else 0)
+        if len(embeddings) != len(texts):
+            sp.meta(warning="embedding_count_mismatch")
     logger.info(f"[{document_id}] Embedded {len(embeddings)} chunks")
 
     await _update_progress(document_id, "indexing", 75)
 
     # 5. Create collection if needed and upsert
-    await create_collection(namespace_id)
-    point_ids = await upsert_chunks(namespace_id, chunks, embeddings)
+    with obs.span("upsert_vectors", inputs={"chunks": len(chunks)}) as sp:
+        await create_collection(namespace_id)
+        point_ids = await upsert_chunks(namespace_id, chunks, embeddings)
+        sp.output(points=len(point_ids))
 
     # Attach point IDs back to chunks for BM25
     for chunk, pid in zip(chunks, point_ids):
@@ -74,9 +100,11 @@ async def ingest_document(
     await _update_progress(document_id, "building_bm25", 90)
 
     # 6. Build/rebuild BM25 index
-    await rebuild_bm25_from_qdrant(namespace_id)
+    with obs.span("build_bm25"):
+        await rebuild_bm25_from_qdrant(namespace_id)
 
     await _update_progress(document_id, "done", 100)
 
+    obs.annotate(chunk_count=len(chunks), namespace_id=namespace_id, project_id=project_id, document_id=document_id)
     logger.info(f"[{document_id}] Ingestion complete. {len(chunks)} chunks indexed.")
     return len(chunks)

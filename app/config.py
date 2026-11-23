@@ -75,6 +75,15 @@ class Settings(BaseSettings):
     # FastText model path
     FASTTEXT_MODEL_PATH: str = "lid.176.bin"
 
+        # LangSmith (LLM / RAG tracing)
+    LANGSMITH_TRACING: bool = False
+    LANGSMITH_API_KEY: str = ""
+    LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"   # EU accounts: https://eu.api.smith.langchain.com
+    LANGSMITH_PROJECT: str = "rag-platform"
+    LANGSMITH_WORKSPACE_ID: str = ""       # only needed if your API key spans several workspaces
+    LANGSMITH_SAMPLE_RATE: float = 1.0     # share of chat turns traced (0.0-1.0). Ingestion is always traced
+    LANGSMITH_HIDE_CONTENT: bool = False   # True = send timings/metadata only, never question/answer/document text
+
     # Plan prices in ETB
     PLAN_PRICES: dict = {
         "pro_monthly": "1100.00",

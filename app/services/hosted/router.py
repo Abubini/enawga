@@ -319,6 +319,7 @@ async def public_bot_chat(
         project.namespace_id, body.message, history,
         session_id=body.session_id, user_id=project.user_id,   # usage is billed to the bot's owner
         persona={"name": bot.name},
+        trace_meta={"service": "hosted", "project_id": project.id},
     )
     return sse_response(stream)
 

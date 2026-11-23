@@ -39,3 +39,4 @@ pytesseract
 websockets
 email_validator
 groq
+langsmith>=0.3

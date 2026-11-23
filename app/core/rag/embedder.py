@@ -4,11 +4,13 @@ import asyncio
 import logging
 from app.config import settings
 
+from app.core import observability as obs
+
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 32
 MAX_RETRIES = 3
 
-
+@obs.traced("embed_texts")
 async def embed_texts(texts: list[str]) -> list[list[float]]:
     """Embed a list of texts. Returns list of 1024-dim L2-normalized vectors."""
     all_embeddings = []
@@ -39,6 +41,7 @@ async def _embed_batch_with_retry(texts: list[str]) -> list[list[float]]:
                 return data["embeddings"]
         except Exception as e:
             last_error = e
+            obs.annotate(embed_failed_attempts=attempt + 1, embed_last_error=f"{type(e).__name__}: {str(e)[:200]}")
             wait = 2 ** attempt  # exponential backoff: 1s, 2s, 4s
             logger.warning(f"Embedding attempt {attempt + 1} failed: {e}. Retrying in {wait}s...")
             await asyncio.sleep(wait)

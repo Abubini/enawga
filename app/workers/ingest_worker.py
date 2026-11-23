@@ -21,6 +21,8 @@ from app.config import settings
 
 from app.core.cleanup import sweep_expired_instant_sessions
 
+app.core import observability as obs
+
 SWEEP_INTERVAL_SECONDS = 600
 
 logging.basicConfig(level=logging.INFO)
@@ -48,48 +50,60 @@ async def process_ingest_job(job_data: dict):
             return
 
         try:
-            doc.status = "processing"
-            await db.commit()
+            with obs.span(
+                "ingest_job", root=True, project=obs.PROJECT_INGEST, tags=["ingest", "upload"],
+                inputs={"filename": filename, "mime_type": mime_type},
+                metadata={
+                    "document_id": document_id, "project_id": project_id,
+                    "namespace_id": namespace_id, "file_size": doc.file_size,
+                },
+            ) as sp:
+                doc.status = "processing"
+                await db.commit()
 
-            # Try to get file bytes from Redis temp store first
-            redis = await get_redis()
+                # Try to get file bytes from Redis temp store first
+                redis = await get_redis()
 
-            # IMPORTANT:
-            # Use a completely separate Redis client for binary document payloads.
-            # Do NOT reuse the connection pool from the normal decode_responses=True client.
-            raw_redis = redis.__class__.from_url(
-                settings.REDIS_URL,
-                decode_responses=False,
-            )
+                # IMPORTANT:
+                # Use a completely separate Redis client for binary document payloads.
+                # Do NOT reuse the connection pool from the normal decode_responses=True client.
+                raw_redis = redis.__class__.from_url(
+                    settings.REDIS_URL,
+                    decode_responses=False,
+                )
 
-            file_bytes = await raw_redis.get(f"ingest_payload:{document_id}")
+                file_bytes = await raw_redis.get(f"ingest_payload:{document_id}")
 
-            if file_bytes:
-                await raw_redis.delete(f"ingest_payload:{document_id}")
-            else:
-                # Fall back to R2 download
-                file_bytes = await download_file(storage_path)
+                if file_bytes:
+                    await raw_redis.delete(f"ingest_payload:{document_id}")
+                    sp.meta(payload_source="redis")
+                else:
+                    # Fall back to R2 download
+                    file_bytes = await download_file(storage_path)
+                    sp.meta(payload_source="r2")
 
-            await raw_redis.close()
+                await raw_redis.close()
 
-            chunk_count = await ingest_document(
-                file_bytes=file_bytes,
-                filename=filename,
-                mime_type=mime_type,
-                document_id=document_id,
-                namespace_id=namespace_id,
-                project_id=project_id,
-            )
+                chunk_count = await ingest_document(
+                    file_bytes=file_bytes,
+                    filename=filename,
+                    mime_type=mime_type,
+                    document_id=document_id,
+                    namespace_id=namespace_id,
+                    project_id=project_id,
+                )
 
-            async with AsyncSessionLocal() as db2:
-                doc2 = await db2.get(Document, document_id)
-                if doc2:
-                    doc2.status = "done"
-                    doc2.chunk_count = chunk_count
-                project2 = await db2.get(Project, project_id)
-                if project2 and project2.status in ("processing", "pending"):
-                    project2.status = "ready"
-                await db2.commit()
+                async with AsyncSessionLocal() as db2:
+                    doc2 = await db2.get(Document, document_id)
+                    if doc2:
+                        doc2.status = "done"
+                        doc2.chunk_count = chunk_count
+                    project2 = await db2.get(Project, project_id)
+                    if project2 and project2.status in ("processing", "pending"):
+                        project2.status = "ready"
+                    await db2.commit()
+
+                sp.output(chunk_count=chunk_count)
 
             logger.info(f"Ingest done: {document_id} — {chunk_count} chunks")
 
@@ -145,7 +159,7 @@ async def process_github_job(job: dict):
     elif job_name == "github_incremental_ingest":
         await _github_incremental_ingest(data)
 
-
+@obs.traced("github_remove_file")
 async def _remove_github_file(namespace_id: str, repo_id: str, file_path: str) -> None:
     """A doc file no longer exists in the repo: remove it from the search index and from our records."""
     from sqlalchemy import delete
@@ -159,7 +173,7 @@ async def _remove_github_file(namespace_id: str, repo_id: str, file_path: str) -
         await db.execute(delete(GitHubDocFile).where(GitHubDocFile.repo_id == repo_id, GitHubDocFile.file_path == file_path))
         await db.commit()
 
-
+@obs.traced("github_sync_file")
 async def _sync_github_file(
     connector, *, repo_id: str, namespace_id: str, project_id: str, owner: str, repo_name: str,
     file_path: str, ref: str | None = None, force: bool = False,
@@ -225,7 +239,7 @@ async def _sync_github_file(
         await db.commit()
     return "indexed"
 
-
+@obs.traced("github_initial_ingest", root=True, project=obs.PROJECT_INGEST, tags=["github", "sync"])
 async def _github_initial_ingest(data: dict):
     """Full sync: index new/changed docs, skip unchanged ones, and drop docs that no longer exist in the repo."""
     from sqlalchemy import select
@@ -268,13 +282,14 @@ async def _github_initial_ingest(data: dict):
 
     # Only call it failed when files existed and NONE of them could be indexed
     nothing_worked = stats["failed"] > 0 and (stats["indexed"] + stats["unchanged"]) == 0
+    obs.annotate(sync_stats=stats, nothing_worked=nothing_worked)
     async with AsyncSessionLocal() as db:
         project = await db.get(Project, project_id)
         if project:
             project.status = "failed" if nothing_worked else "ready"
         await db.commit()
 
-
+@obs.traced("github_incremental_ingest", root=True, project=obs.PROJECT_INGEST, tags=["github", "push"])
 async def _github_incremental_ingest(data: dict):
     """A push happened: update only the changed doc files (a file that was deleted is removed from the index)."""
     from app.services.github.connector import GitHubConnector
@@ -353,11 +368,15 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, handle_signal)
 
     async def main():
-        await asyncio.gather(
-            run_ingest_worker(),
-            run_github_worker(),
-            run_cleanup_worker(),
-            run_instant_sweeper(),
-        )
+        try:
+            await asyncio.gather(
+                run_ingest_worker(),
+                run_github_worker(),
+                run_cleanup_worker(),
+                run_instant_sweeper(),
+            )
+        finally:
+            obs.flush()
+    
 
     asyncio.run(main())

@@ -172,7 +172,9 @@ async def _tool_query_namespace(args: dict) -> dict:
     session_id = args.get("session_id", "mcp-session")
 
     full_response = ""
-    stream, metadata = await run_query_pipeline(namespace_id, question, [])
+    stream, metadata = await run_query_pipeline(
+        namespace_id, question, [], trace_meta={"service": "mcp", "mcp_session": session_id}
+    )
     async for token in stream:
         full_response += token
 

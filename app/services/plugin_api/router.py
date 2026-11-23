@@ -40,6 +40,8 @@ from app.core.cleanup import delete_document_data
 from app.core.github_source import get_owned_github_repo, github_source_info, project_has_api
 from sqlalchemy import delete as sql_delete
 
+from app.core import observability as obs
+
 router = APIRouter()
 v1_router = APIRouter()  # /v1/* developer endpoints
 
@@ -181,7 +183,14 @@ def _safe_filename(name: str | None) -> str:
     name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).strip() or "upload"
     return name[-150:]
 
+def _upload_inputs(inputs: dict) -> dict:
+    project, user, files = inputs.get("project"), inputs.get("user"), inputs.get("files") or []
+    return {
+        "project_id": getattr(project, "id", None), "user_id": getattr(user, "id", None),
+        "plan": getattr(user, "plan", None), "files": [getattr(f, "filename", None) for f in files],
+    }
 
+@obs.traced("upload_documents", root=True, project=obs.PROJECT_INGEST, tags=["upload", "api"], process_inputs=_upload_inputs)
 async def _ingest_uploads(project: Project, user: User, files: list[UploadFile], db: AsyncSession) -> list[dict]:
     """Validate, store and queue documents. Shared by the dashboard upload and the secret-key API."""
     import magic
@@ -618,5 +627,9 @@ async def developer_chat(
     stream, metadata = await run_query_pipeline(
         project.namespace_id, body.message, history,
         session_id=body.session_id, user_id=project.user_id,
+        trace_meta={
+            "service": "plugin_api", "project_id": project_id,
+            "key_type": "public" if request.headers.get("x-api-key", "").startswith("pk_") else "secret",
+        },
     )
     return sse_response(stream)

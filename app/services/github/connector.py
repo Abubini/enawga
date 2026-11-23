@@ -7,6 +7,8 @@ from app.config import settings
 
 from urllib.parse import urlparse
 
+from app.core import observability as obs
+
 GITHUB_API = "https://api.github.com"
 DOC_EXTENSIONS = {".md", ".mdx", ".rst", ".txt"}
 DOC_DIRECTORIES = {"docs", "documentation", "doc", "wiki", "guides", "manual"}
@@ -96,6 +98,7 @@ class GitHubConnector:
                 doc_files.append(path)
         return doc_files
 
+    @obs.traced("github_get_file")
     async def get_file_content(self, owner: str, repo: str, path: str, ref: str | None = None) -> tuple[str, str]:
         """Returns (content, sha) for a file."""
         url = f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}"
@@ -139,6 +142,7 @@ class GitHubConnector:
             f"repository (private repositories need the 'repo' scope, or a fine-grained token that includes this repository)."
         )
 
+    @obs.traced("github_check_repo_access")
     async def check_repo_access(self, owner: str, repo: str) -> dict:
         """Step 1 of connecting: can this token see the repository? Returns the repository info."""
         async with httpx.AsyncClient(timeout=15) as client:
@@ -166,6 +170,7 @@ class GitHubConnector:
         resp.raise_for_status()
         return resp.json()
 
+    @obs.traced("github_discover_docs")
     async def discover_doc_files_checked(self, owner: str, repo: str, branch: str) -> list[str]:
         """Step 2: can the token read the files? Returns the documentation files found."""
         async with httpx.AsyncClient(timeout=30) as client:

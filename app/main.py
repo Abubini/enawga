@@ -11,6 +11,8 @@ from app.core.db.database import engine
 from app.core.redis_client import close_redis
 from app.middleware.cors import setup_cors, SecurityHeadersMiddleware, RequestIdMiddleware
 
+from app.core import observability
+
 # Routers
 from app.routers.auth import router as auth_router
 from app.routers.users import router as users_router
@@ -61,6 +63,7 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down...")
     await close_redis()
     await engine.dispose()
+    observability.flush()
 
 
 def create_app() -> FastAPI:
@@ -121,7 +124,7 @@ def create_app() -> FastAPI:
     # ── Health ────────────────────────────────────────────────────────────────
     @app.get("/health", tags=["Health"])
     async def health():
-        return {"status": "ok", "version": "1.1.0", "env": settings.APP_ENV}
+        return {"status": "ok", "version": "1.1.0", "env": settings.APP_ENV, "tracing": observability.ENABLED}
 
     @app.get("/", tags=["Health"])
     async def root():

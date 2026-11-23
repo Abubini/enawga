@@ -12,6 +12,8 @@ from app.core.rag.translator import translate_text
 from app.core.rag.vector_store import sample_chunk_texts, search_vectors
 from app.core.redis_client import get_redis
 
+from app.core import observability as obs
+
 logger = logging.getLogger(__name__)
 
 LANG_SHARE_MIN = 0.15          # a language counts as "a language of the documents" at 15% of the chunks
@@ -36,6 +38,7 @@ def reciprocal_rank_fusion(dense_results: list[dict], sparse_results: list[dict]
     return fuse_rankings([dense_results, sparse_results], k=k, top=20)
 
 
+@obs.traced("hybrid_retrieve")
 async def hybrid_retrieve(namespace_id: str, query: str, lang: str = "en", top_k: int = 20) -> list[dict]:
     """Vector search + keyword search for ONE phrasing of the question."""
     query_vector = await embed_query(query)
@@ -46,6 +49,7 @@ async def hybrid_retrieve(namespace_id: str, query: str, lang: str = "en", top_k
     return fuse_rankings([dense, sparse])
 
 
+@obs.traced("namespace_languages")
 async def get_namespace_languages(namespace_id: str) -> list[str]:
     """
     The languages a project's documents are written in (each >= 15% of the chunks), most common first.
@@ -74,6 +78,7 @@ async def get_namespace_languages(namespace_id: str) -> list[str]:
     return languages
 
 
+@obs.traced("cross_lingual_retrieve")
 async def cross_lingual_retrieve(
     namespace_id: str, query: str, query_lang: str, top_k: int = 20, source_langs: list[str] | None = None,
 ) -> tuple[list[dict], dict[str, str]]:
@@ -105,11 +110,17 @@ async def cross_lingual_retrieve(
             if isinstance(text, str) and text.strip():
                 key = target if target not in variants else f"{target}#{source}"
                 variants[key] = text.strip()
+    obs.annotate(
+        query_lang=query_lang, doc_languages=doc_languages, translation_targets=targets,
+        translations_requested=len(jobs), translations_received=len(variants) - 1,
+    )
 
     results = await asyncio.gather(
         *(hybrid_retrieve(namespace_id, text, lang=key.split("#")[0], top_k=top_k) for key, text in variants.items()),
         return_exceptions=True,
     )
+    obs.annotate(branch_errors=[f"{type(r).__name__}: {str(r)[:200]}" for r in results if isinstance(r, Exception)])
+    
     rankings = [r for r in results if not isinstance(r, Exception)]
     if not rankings:
         raise next(r for r in results if isinstance(r, Exception))

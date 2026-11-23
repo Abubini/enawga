@@ -168,6 +168,7 @@ async def instant_chat(body: InstantChatRequest, request: Request):
     stream, metadata = await run_query_pipeline(
         data["namespace_id"], body.message, history,
         session_id=body.session_id, user_id=data.get("user_id"),
+        trace_meta={"service": "instant", "project_id": data.get("project_id")},
     )
     return sse_response(stream)
 

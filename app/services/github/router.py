@@ -24,6 +24,8 @@ from app.core.github_url import parse_repo_url
 
 from app.core.analytics import usage_totals
 
+from app.core import observability as obs
+
 router = APIRouter()
 
 
@@ -86,19 +88,25 @@ async def connect_repo(
 
     # ── Check everything BEFORE creating anything, and explain failures clearly ──
     connector = GitHubConnector(body.github_token)
-    repo_info = await connector.check_repo_access(owner, repo_name)                 # 1) can the token see the repo?
-    owner, repo_name = repo_info.get("owner", {}).get("login", owner), repo_info.get("name", repo_name)  # real spelling
-    branch = repo_info.get("default_branch") or "main"
-    doc_files = await connector.discover_doc_files_checked(owner, repo_name, branch)  # 2) can it read the files?
-    if not doc_files:                                                               # 3) is there documentation?
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"No documentation files were found in {owner}/{repo_name} (branch '{branch}'). I look for README / "
-                f"CHANGELOG / CONTRIBUTING / LICENSE files at the top level, and .md, .mdx, .rst or .txt files inside "
-                f"folders named docs, doc, documentation, guides, manual or wiki."
-            ),
-        )
+    with obs.span(
+        "github_connect_checks", root=True, project=obs.PROJECT_INGEST, tags=["github", "connect"],
+        inputs={"repo": f"{owner}/{repo_name}", "token_kind": connector.token_kind()},
+        metadata={"user_id": user.id, "plan": user.plan},
+    ) as sp:
+        repo_info = await connector.check_repo_access(owner, repo_name)                 # 1) can the token see the repo?
+        owner, repo_name = repo_info.get("owner", {}).get("login", owner), repo_info.get("name", repo_name)  # real spelling
+        branch = repo_info.get("default_branch") or "main"
+        doc_files = await connector.discover_doc_files_checked(owner, repo_name, branch)  # 2) can it read the files?
+        sp.output(repo=f"{owner}/{repo_name}", branch=branch, doc_files_found=len(doc_files), sample=doc_files[:10])
+        if not doc_files:                                                               # 3) is there documentation?
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"No documentation files were found in {owner}/{repo_name} (branch '{branch}'). I look for README / "
+                    f"CHANGELOG / CONTRIBUTING / LICENSE files at the top level, and .md, .mdx, .rst or .txt files inside "
+                    f"folders named docs, doc, documentation, guides, manual or wiki."
+                ),
+            )
     head_sha = await connector.get_branch_sha(owner, repo_name, branch)
 
     # ── Create the project ──
@@ -264,9 +272,15 @@ async def resync_repo(
 
     github_token = decrypt_value(repo.github_token)
     connector = GitHubConnector(github_token)
-    info = await connector.check_repo_access(repo.owner, repo.repo_name)
-    branch = info.get("default_branch") or repo.default_branch or "main"
-    doc_files = await connector.discover_doc_files_checked(repo.owner, repo.repo_name, branch)
+    with obs.span(
+        "github_resync_checks", root=True, project=obs.PROJECT_INGEST, tags=["github", "resync"],
+        inputs={"repo": f"{repo.owner}/{repo.repo_name}", "token_kind": connector.token_kind()},
+        metadata={"user_id": user.id, "repo_id": repo.id},
+    ) as sp:
+        info = await connector.check_repo_access(repo.owner, repo.repo_name)
+        branch = info.get("default_branch") or repo.default_branch or "main"
+        doc_files = await connector.discover_doc_files_checked(repo.owner, repo.repo_name, branch)
+        sp.output(branch=branch, doc_files_found=len(doc_files))
 
     project.status = "processing"
 

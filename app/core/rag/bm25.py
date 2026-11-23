@@ -10,6 +10,8 @@ from collections import OrderedDict
 import re
 import unicodedata
 
+from app.core import observability as obs
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,12 +56,13 @@ async def build_bm25_index(namespace_id: str, chunks: list[dict]) -> None:
 _BM25_CACHE: "OrderedDict[str, tuple[str, BM25Okapi, list]]" = OrderedDict()
 _BM25_CACHE_MAX = 32
 
-
+@obs.traced("bm25_search")
 async def bm25_search(namespace_id: str, query: str, lang: str = "en", top_n: int = 20) -> list[dict]:
     """Load BM25 index from Redis (built once, reused until the stored corpus changes) and search."""
     redis = await get_redis()
     data = await redis.get(f"bm25:{namespace_id}")
     if not data:
+        obs.annotate(bm25_index="missing")
         return []
 
     signature = hashlib.md5(data.encode("utf-8")).hexdigest()

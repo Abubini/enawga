@@ -1,7 +1,12 @@
 """Groq LLM client (free tier): warm document answers, small talk, and follow-up rewriting."""
+import asyncio
+import time
 from groq import AsyncGroq
 from typing import AsyncGenerator
 from app.config import settings
+
+
+from app.core import observability as obs
 
 from app.core.rag.markers import NO_ANSWER_MARKER
 
@@ -33,32 +38,74 @@ def _extract_total_tokens(chunk) -> int | None:
     return getattr(usage, "total_tokens", None)
 
 
+def _extract_usage(chunk) -> dict | None:
+    """Token counts Groq reports at the end of a stream (prompt / completion / total)."""
+    usage = getattr(chunk, "usage", None)
+    if usage is None:
+        x_groq = getattr(chunk, "x_groq", None)
+        usage = getattr(x_groq, "usage", None) if x_groq is not None else None
+    if usage is None:
+        return None
+    get = usage.get if isinstance(usage, dict) else (lambda k: getattr(usage, k, None))
+    return {
+        "input_tokens": get("prompt_tokens"),
+        "output_tokens": get("completion_tokens"),
+        "total_tokens": get("total_tokens"),
+    }
+
+
 async def _stream(
-    messages: list[dict], *, model: str, usage: dict | None, temperature: float, max_tokens: int | None = None
+    messages: list[dict], *, model: str, usage: dict | None, temperature: float, max_tokens: int | None = None,
+    trace=None, name: str = "llm_stream",
 ) -> AsyncGenerator[str, None]:
     """Stream tokens from Groq and add the tokens spent to usage['tokens'] when finished."""
-    reported_tokens = None
+    run = (trace or obs.NULL).child(
+        name, run_type="llm",
+        inputs={"messages": messages},
+        metadata={"ls_provider": "groq", "ls_model_name": model, "ls_temperature": temperature, "model": model},
+    )
+    started = time.perf_counter()
+    first_token_ms = None
+    reported: dict = {}
     produced: list[str] = []
+    error = None
+    interrupted = False
     try:
         kwargs = {"model": model, "messages": messages, "stream": True, "temperature": temperature}
         if max_tokens:
             kwargs["max_tokens"] = max_tokens
         stream = await client.chat.completions.create(**kwargs)
         async for chunk in stream:
-            total = _extract_total_tokens(chunk)
-            if total:
-                reported_tokens = total
+            got = _extract_usage(chunk)
+            if got and got.get("total_tokens"):
+                reported = got
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
             if delta and delta.content:
+                if first_token_ms is None:
+                    first_token_ms = int((time.perf_counter() - started) * 1000)
                 produced.append(delta.content)
                 yield delta.content
+    except (GeneratorExit, asyncio.CancelledError):
+        interrupted = True   # the visitor closed the chat mid-answer
+        raise
+    except Exception as exc:
+        error = exc
+        raise
     finally:
+        reported_tokens = reported.get("total_tokens")
+        spent = reported_tokens or _estimate_tokens(*[m["content"] for m in messages], "".join(produced))
         if usage is not None:
-            spent = reported_tokens or _estimate_tokens(*[m["content"] for m in messages], "".join(produced))
             usage["tokens"] = usage.get("tokens", 0) + spent
-
+        run.meta(
+            first_token_ms=first_token_ms, total_ms=int((time.perf_counter() - started) * 1000),
+            interrupted=interrupted, tokens=spent, tokens_estimated=not reported_tokens,
+        )
+        run.output(choices=[{"message": {"role": "assistant", "content": "".join(produced)}}])
+        if reported.get("input_tokens") and reported.get("output_tokens"):
+            run.output(usage_metadata={k: v for k, v in reported.items() if v})   # LangSmith shows token counts from this
+        run.finish(error=error)
 
 # ── Answers grounded in the documents ─────────────────────────────────────────
 
@@ -119,6 +166,7 @@ async def stream_answer(
     persona: dict | None = None,
     low_confidence: bool = False,
     question_hint: str | None = None,
+    trace=None,
 ) -> AsyncGenerator[str, None]:
     messages = [{
         "role": "system",
@@ -126,7 +174,9 @@ async def stream_answer(
     }]
     messages.extend(chat_history)
     messages.append({"role": "user", "content": user_message})
-    async for token in _stream(messages, model=settings.GROQ_MODEL, usage=usage, temperature=0.3):
+    async for token in _stream(
+        messages, model=settings.GROQ_MODEL, usage=usage, temperature=0.3, trace=trace, name="generate_answer"
+    ):
         yield token
 
 
@@ -158,6 +208,7 @@ async def stream_smalltalk(
     chat_history: list[dict],
     usage: dict | None = None,
     persona: dict | None = None,
+    trace=None,
 ) -> AsyncGenerator[str, None]:
     name = _persona_name(persona)
     hints = "\n".join(f"- {_KIND_HINTS[k].format(name=name)}" for k in kinds if k in _KIND_HINTS)
@@ -171,7 +222,10 @@ async def stream_smalltalk(
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend(chat_history[-6:])
     messages.append({"role": "user", "content": user_message})
-    async for token in _stream(messages, model=settings.GROQ_FAST_MODEL, usage=usage, temperature=0.8, max_tokens=200):
+    async for token in _stream(
+        messages, model=settings.GROQ_FAST_MODEL, usage=usage, temperature=0.8, max_tokens=200,
+        trace=trace, name="generate_smalltalk",
+    ):
         yield token
 
 
@@ -191,18 +245,36 @@ async def rewrite_query_checked(
             f"Conversation history:\n{history_context}\n\n"
             f"Latest question: {query}"
         )
-        response = await client.chat.completions.create(
-            model=settings.GROQ_FAST_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=200,
-            timeout=5,
-        )
-        if usage is not None and getattr(response, "usage", None):
-            usage["tokens"] = usage.get("tokens", 0) + (response.usage.total_tokens or 0)
-        rewritten = (response.choices[0].message.content or "").strip().strip('"')
-        return (rewritten, True) if rewritten else (query, False)
     except Exception:
         return query, False
+
+    with obs.span(
+        "rewrite_query", run_type="llm",
+        inputs={"messages": [{"role": "user", "content": prompt}]},
+        metadata={"ls_provider": "groq", "ls_model_name": settings.GROQ_FAST_MODEL},
+    ) as sp:
+        try:
+            response = await client.chat.completions.create(
+                model=settings.GROQ_FAST_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=200,
+                timeout=5,
+            )
+            resp_usage = getattr(response, "usage", None)
+            if usage is not None and resp_usage:
+                usage["tokens"] = usage.get("tokens", 0) + (resp_usage.total_tokens or 0)
+            rewritten = (response.choices[0].message.content or "").strip().strip('"')
+            sp.output(choices=[{"message": {"role": "assistant", "content": rewritten}}], ok=bool(rewritten))
+            if resp_usage and resp_usage.prompt_tokens and resp_usage.completion_tokens:
+                sp.output(usage_metadata={
+                    "input_tokens": resp_usage.prompt_tokens, "output_tokens": resp_usage.completion_tokens,
+                    "total_tokens": resp_usage.total_tokens,
+                })
+            return (rewritten, True) if rewritten else (query, False)
+        except Exception as exc:   # the pipeline carries on with the original question; the trace shows why
+            sp.fail(exc)
+            sp.meta(fallback="original_question")
+            return query, False
 
 
 async def rewrite_query(query: str, chat_history: list[dict], lang: str = "en") -> str:

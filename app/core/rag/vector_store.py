@@ -9,6 +9,8 @@ from app.core.rag.cache import bump_namespace_version
 
 import logging
 
+from app.core import observability as obs
+
 
 _client: AsyncQdrantClient | None = None
 
@@ -42,7 +44,7 @@ async def delete_collection(namespace_id: str) -> None:
         pass
     await bump_namespace_version(namespace_id) 
 
-
+@obs.traced("qdrant_upsert")
 async def upsert_chunks(namespace_id: str, chunks: list[dict], embeddings: list[list[float]]) -> list[str]:
     """Upsert chunks with their embeddings. Returns list of point IDs."""
     client = get_qdrant_client()
@@ -71,7 +73,7 @@ async def upsert_chunks(namespace_id: str, chunks: list[dict], embeddings: list[
         await bump_namespace_version(namespace_id)
     return point_ids
 
-
+@obs.traced("search_vectors")
 async def search_vectors(namespace_id: str, query_vector: list[float], top_k: int = 20) -> list[dict]:
     client = get_qdrant_client()
     try:
@@ -87,6 +89,7 @@ async def search_vectors(namespace_id: str, query_vector: list[float], top_k: in
             )
     except Exception as e:
         logger.error(f"Vector search failed for {namespace_id}: {e}")   # never fail silently again
+        obs.annotate(search_error=f"{type(e).__name__}: {str(e)[:300]}")
         return []
     return [
         {
