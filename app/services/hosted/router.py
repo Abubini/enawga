@@ -63,11 +63,20 @@ def _bot_token_is_valid(token: str, project_id: str) -> bool:
     return payload.get("type") == "bot" and payload.get("sub") == project_id
 
 
+_SLUG_SUFFIX = re.compile(r"-([0-9a-f]{6})$")
+
+
 async def _resolve_bot(db: AsyncSession, identifier: str) -> HostedBot | None:
     """Find a bot by its public slug (shared link) or by its project/bot id."""
     bot = await db.scalar(select(HostedBot).where(HostedBot.slug == identifier))
     if bot:
         return bot
+    match = _SLUG_SUFFIX.search(identifier)
+    if match:
+        # An older link from before the bot was renamed: the 6-character code at the end never changes
+        bot = await db.scalar(select(HostedBot).where(HostedBot.slug.like(f"%-{match.group(1)}")))
+        if bot:
+            return bot
     try:
         uuid.UUID(identifier)
     except ValueError:
@@ -75,9 +84,9 @@ async def _resolve_bot(db: AsyncSession, identifier: str) -> HostedBot | None:
     return await db.scalar(select(HostedBot).where(HostedBot.project_id == identifier))
 
 
-def _slugify(name: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    return f"{slug}-{secrets.token_hex(3)}"
+def _slugify(name: str, suffix: str | None = None) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:80].strip("-") or "bot"
+    return f"{base}-{suffix or secrets.token_hex(3)}"   # the slug column holds 100 characters
 
 
 async def _check_bot_limit(user: User, db: AsyncSession):
@@ -286,6 +295,11 @@ async def update_bot_settings(
         raise HTTPException(status_code=404, detail="Bot not found")
 
     if body.name is not None:
+        if body.name != bot.name:
+            # keep the bot's 6-character code, only the name part of the link changes
+            match = _SLUG_SUFFIX.search(bot.slug)
+            bot.slug = _slugify(body.name, match.group(1) if match else None)
+            bot.public_url = f"{settings.FRONTEND_URL}/bot/{bot.slug}"
         bot.name = body.name
         project.name = body.name
     if body.welcome_message is not None:
