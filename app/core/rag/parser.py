@@ -54,20 +54,11 @@ def _parse_docx(file_bytes: bytes, filename: str) -> list[dict]:
     import docx
     import io
     doc = docx.Document(io.BytesIO(file_bytes))
+    lines = _docx_lines(doc)
     sections = []
-    lines = []
-    line_num = 0
-    for para in doc.paragraphs:
-        text = para.text.strip()
-        if text:
-            lines.append((line_num, text))
-            line_num += 1
-    # Group into page-like sections of 50 paragraphs
-    chunk_size = 50
-    for i in range(0, max(1, len(lines)), chunk_size):
+    chunk_size = 50   # group into page-like sections of 50 lines
+    for i in range(0, len(lines), chunk_size):
         group = lines[i: i + chunk_size]
-        if not group:
-            continue
         sections.append({
             "text": "\n".join(t for _, t in group),
             "page": (i // chunk_size) + 1,
@@ -76,6 +67,31 @@ def _parse_docx(file_bytes: bytes, filename: str) -> list[dict]:
             "source_file": filename,
         })
     return sections
+
+
+def _docx_lines(doc) -> list[tuple[int, str]]:
+    """Paragraphs AND table rows, in document order (tables used to be skipped entirely)."""
+    texts: list[str] = []
+    try:
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+        for child in doc.element.body.iterchildren():
+            if child.tag.endswith("}p"):
+                text = Paragraph(child, doc).text.strip()
+                if text:
+                    texts.append(text)
+            elif child.tag.endswith("}tbl"):
+                for row in Table(child, doc).rows:
+                    cells: list[str] = []
+                    for cell in row.cells:
+                        cell_text = " ".join(cell.text.split())
+                        if cell_text and (not cells or cells[-1] != cell_text):   # merged cells repeat their text
+                            cells.append(cell_text)
+                    if cells:
+                        texts.append(" | ".join(cells))
+    except Exception:
+        texts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]   # fall back to plain paragraphs
+    return list(enumerate(texts))
 
 
 def _parse_text(file_bytes: bytes, filename: str) -> list[dict]:

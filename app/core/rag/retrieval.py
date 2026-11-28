@@ -30,8 +30,17 @@ def fuse_rankings(rankings: list[list[dict]], k: int = 60, top: int = 20) -> lis
             rid = result["id"]
             scores[rid] = scores.get(rid, 0) + 1 / (k + rank + 1)
             chunk_map.setdefault(rid, result)
-    ranked_ids = sorted(scores, key=lambda x: scores[x], reverse=True)[:top]
-    return [{**chunk_map[rid], "rrf_score": scores[rid]} for rid in ranked_ids]
+    ranked_ids = sorted(scores, key=lambda x: scores[x], reverse=True)
+    fused, seen_texts = [], set()
+    for rid in ranked_ids:
+        text = " ".join((chunk_map[rid].get("text") or "").split())
+        if text and text in seen_texts:   # the same passage indexed twice (a document that was ingested more than once)
+            continue
+        seen_texts.add(text)
+        fused.append({**chunk_map[rid], "rrf_score": scores[rid]})
+        if len(fused) >= top:
+            break
+    return fused
 
 
 def reciprocal_rank_fusion(dense_results: list[dict], sparse_results: list[dict], k: int = 60) -> list[dict]:
@@ -46,6 +55,7 @@ async def hybrid_retrieve(namespace_id: str, query: str, lang: str = "en", top_k
         search_vectors(namespace_id, query_vector, top_k=top_k),
         bm25_search(namespace_id, query, lang=lang, top_n=top_k),
     )
+    obs.annotate(dense_hits=len(dense), keyword_hits=len(sparse))   # 0 dense hits = the vector search is failing
     return fuse_rankings([dense, sparse])
 
 

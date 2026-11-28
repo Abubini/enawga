@@ -2,7 +2,7 @@
 import uuid
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
-    Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue, FilterSelector
+    Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue, FilterSelector, PayloadSchemaType
 )
 from app.config import settings
 from app.core.rag.cache import bump_namespace_version
@@ -34,7 +34,14 @@ async def create_collection(namespace_id: str) -> None:
             collection_name=namespace_id,
             vectors_config=VectorParams(size=1024, distance=Distance.COSINE),
         )
-
+    # Filters on these fields (delete one document's chunks, drop stale chunks) need an index on stricter Qdrant setups.
+    for field in ("document_id", "source_file"):
+        try:
+            await client.create_payload_index(
+                collection_name=namespace_id, field_name=field, field_schema=PayloadSchemaType.KEYWORD
+            )
+        except Exception as e:
+            logger.debug(f"Payload index on {field} not created: {e}")
 
 async def delete_collection(namespace_id: str) -> None:
     client = get_qdrant_client()
@@ -73,24 +80,52 @@ async def upsert_chunks(namespace_id: str, chunks: list[dict], embeddings: list[
         await bump_namespace_version(namespace_id)
     return point_ids
 
-@obs.traced("search_vectors")
+async def _search_via_rest(namespace_id: str, query_vector: list[float], top_k: int) -> list:
+    """Last resort: Qdrant's classic REST search endpoint (works whatever the client / server versions are)."""
+    import httpx
+    from types import SimpleNamespace
+
+    headers = {"api-key": settings.QDRANT_API_KEY} if settings.QDRANT_API_KEY else {}
+    async with httpx.AsyncClient(timeout=15) as http:
+        response = await http.post(
+            f"{settings.QDRANT_URL.rstrip('/')}/collections/{namespace_id}/points/search",
+            json={"vector": query_vector, "limit": top_k, "with_payload": True},
+            headers=headers,
+        )
+        response.raise_for_status()
+        return [SimpleNamespace(id=p["id"], score=p["score"], payload=p.get("payload")) for p in response.json()["result"]]
+
+
 async def search_vectors(namespace_id: str, query_vector: list[float], top_k: int = 20) -> list[dict]:
     client = get_qdrant_client()
-    try:
-        if hasattr(client, "query_points"):
-            # current qdrant-client: search() was removed, so the old call silently returned [] and vector search was dead
+    results, errors = None, []
+    if hasattr(client, "query_points"):
+        try:
             response = await client.query_points(
                 collection_name=namespace_id, query=query_vector, limit=top_k, with_payload=True
             )
             results = response.points
-        else:
+        except Exception as e:
+            errors.append(f"query_points: {type(e).__name__}: {str(e)[:200]}")
+    if results is None and hasattr(client, "search"):
+        try:
             results = await client.search(
                 collection_name=namespace_id, query_vector=query_vector, limit=top_k, with_payload=True
             )
-    except Exception as e:
-        logger.error(f"Vector search failed for {namespace_id}: {e}")   # never fail silently again
-        obs.annotate(search_error=f"{type(e).__name__}: {str(e)[:300]}")
+        except Exception as e:
+            errors.append(f"search: {type(e).__name__}: {str(e)[:200]}")
+    if results is None:
+        try:
+            results = await _search_via_rest(namespace_id, query_vector, top_k)
+        except Exception as e:
+            errors.append(f"rest: {type(e).__name__}: {str(e)[:200]}")
+    if results is None:
+        logger.error(f"Vector search failed for {namespace_id}: {' | '.join(errors)}")   # never fail silently
+        obs.annotate(search_error=" | ".join(errors))
         return []
+    if errors:
+        logger.warning(f"Vector search needed a fallback for {namespace_id}: {' | '.join(errors)}")
+        obs.annotate(search_fallback=" | ".join(errors))
     return [
         {
             "id": str(r.id),
@@ -152,8 +187,8 @@ async def delete_document_points(namespace_id: str, document_id: str) -> None:
                 filter=Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))])
             ),
         )
-    except Exception:
-        pass  # collection may not exist (e.g. nothing was ever indexed)
+    except Exception as e:   # collection may not exist yet, but never hide a real failure: stale chunks would stay searchable
+        logger.warning(f"Could not delete the chunks of document {document_id} from {namespace_id}: {e}")
     await bump_namespace_version(namespace_id)
 
 
@@ -205,3 +240,15 @@ async def delete_stale_points(namespace_id: str, source_file: str, keep_document
     except Exception:
         pass
     await bump_namespace_version(namespace_id)
+
+async def count_points(namespace_id: str, document_id: str | None = None) -> int | None:
+    """Number of indexed chunks in a namespace (or of one document). None if the collection can't be read."""
+    client = get_qdrant_client()
+    try:
+        flt = None
+        if document_id:
+            flt = Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))])
+        result = await client.count(collection_name=namespace_id, count_filter=flt, exact=True)
+        return int(result.count)
+    except Exception:
+        return None

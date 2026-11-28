@@ -56,10 +56,31 @@ async def build_bm25_index(namespace_id: str, chunks: list[dict]) -> None:
 _BM25_CACHE: "OrderedDict[str, tuple[str, BM25Okapi, list]]" = OrderedDict()
 _BM25_CACHE_MAX = 32
 
+async def _ensure_in_sync(namespace_id: str, redis) -> None:
+    """The keyword index must hold exactly the chunks that are in the vector index (checked once per version)."""
+    from app.core.rag.cache import get_namespace_version
+    from app.core.rag.vector_store import count_points
+
+    try:
+        flag = f"bm25ok:{namespace_id}:{await get_namespace_version(namespace_id)}"
+        if await redis.get(flag):
+            return
+        expected = await count_points(namespace_id)
+        raw = await redis.get(f"bm25:{namespace_id}")
+        actual = len(json.loads(raw)) if raw else 0
+        if expected is not None and expected != actual:
+            logger.warning(f"Keyword index of {namespace_id} is out of sync ({actual} chunks vs {expected} indexed): rebuilding it")
+            await rebuild_bm25_from_qdrant(namespace_id)
+        await redis.set(flag, "1", ex=3600)
+    except Exception as e:
+        logger.warning(f"Could not verify the keyword index of {namespace_id}: {e}")
+
+
 @obs.traced("bm25_search")
 async def bm25_search(namespace_id: str, query: str, lang: str = "en", top_n: int = 20) -> list[dict]:
     """Load BM25 index from Redis (built once, reused until the stored corpus changes) and search."""
     redis = await get_redis()
+    await _ensure_in_sync(namespace_id, redis)
     data = await redis.get(f"bm25:{namespace_id}")
     if not data:
         obs.annotate(bm25_index="missing")
@@ -102,6 +123,7 @@ async def rebuild_bm25_from_qdrant(namespace_id: str) -> None:
     if chunks is None:
         return  # couldn't read the collection: keep the old index rather than wiping it
     if not chunks:
+        logger.warning(f"Could not read the vector index of {namespace_id}; keeping the old keyword index")
         await delete_bm25_index(namespace_id)
         return
     await build_bm25_index(namespace_id, chunks)

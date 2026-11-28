@@ -33,6 +33,16 @@ POLL_INTERVAL = 1.0
 running = True
 
 
+async def _wait_for_document(db, document_id: str, attempts: int = 30, delay: float = 0.5):
+    """The upload request commits its Document row a moment after queueing the job: wait up to ~15s for it
+    instead of silently dropping the job."""
+    for _ in range(attempts):
+        doc = await db.get(Document, document_id)
+        if doc:
+            return doc
+        await asyncio.sleep(delay)
+    return None
+
 async def process_ingest_job(job_data: dict):
     document_id = job_data["document_id"]
     namespace_id = job_data["namespace_id"]
@@ -44,9 +54,9 @@ async def process_ingest_job(job_data: dict):
     logger.info(f"Processing ingest job: {document_id} ({filename})")
 
     async with AsyncSessionLocal() as db:
-        doc = await db.get(Document, document_id)
+        doc = await _wait_for_document(db, document_id)
         if not doc:
-            logger.warning(f"Document {document_id} not found — skipping")
+            logger.error(f"Document {document_id} never appeared in the database (waited 15s) — job dropped")
             return
 
         try:

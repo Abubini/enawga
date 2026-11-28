@@ -7,7 +7,7 @@ from app.core.rag.parser import parse_document
 from app.core.rag.chunker import chunk_sections
 from app.core.rag.language import detect_language
 from app.core.rag.embedder import embed_texts
-from app.core.rag.vector_store import create_collection, upsert_chunks
+from app.core.rag.vector_store import create_collection, upsert_chunks, delete_document_points
 from app.core.rag.bm25 import build_bm25_index
 from app.core.redis_client import get_redis
 
@@ -47,6 +47,11 @@ async def ingest_document(
         if not sections:
             sp.meta(warning="no_text_extracted")   # e.g. a scanned PDF: ingestion would 'succeed' with 0 chunks
     logger.info(f"[{document_id}] Parsed {len(sections)} sections from {filename}")
+    if not sections:
+        raise ValueError(
+            "No readable text was found in this file. If it is a scanned PDF or an image-only document it needs OCR; "
+            "otherwise it may be empty or password-protected."
+        )
 
     await _update_progress(document_id, "chunking", 25)
 
@@ -60,6 +65,8 @@ async def ingest_document(
             max_chars=max(sizes, default=0),
         )
     logger.info(f"[{document_id}] Created {len(chunks)} chunks")
+    if not chunks:
+        raise ValueError("This file contains text, but too little to index.")
 
     await _update_progress(document_id, "detecting_language", 35)
 
@@ -88,8 +95,9 @@ async def ingest_document(
     await _update_progress(document_id, "indexing", 75)
 
     # 5. Create collection if needed and upsert
-    with obs.span("upsert_vectors", inputs={"chunks": len(chunks)}) as sp:
+     with obs.span("upsert_vectors", inputs={"chunks": len(chunks)}) as sp:
         await create_collection(namespace_id)
+        await delete_document_points(namespace_id, document_id)   # re-ingesting replaces this document's old chunks
         point_ids = await upsert_chunks(namespace_id, chunks, embeddings)
         sp.output(points=len(point_ids))
 

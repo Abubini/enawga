@@ -184,6 +184,8 @@ async def upload_bot_doc(
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
+    import magic
+
     project = await db.get(Project, bot_id)
     if not project or project.user_id != user.id or project.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Bot not found")
@@ -194,29 +196,50 @@ async def upload_bot_doc(
             detail="This chatbot's knowledge comes from a GitHub repository. Update the docs in the repo (or re-sync) instead of uploading files.",
         )
 
-    max_mb = PLAN_LIMITS[user.plan]["file_size_mb"]
-    results = []
-    for file in files:
-        content = await file.read()
-        if len(content) > max_mb * 1024 * 1024:
-            raise HTTPException(status_code=413, detail=f"File {file.filename} exceeds {max_mb}MB limit")
+    limits = PLAN_LIMITS[user.plan]
+    max_bytes = limits["file_size_mb"] * 1024 * 1024
+    max_docs = limits["docs_per_project"]
+    existing = await db.scalar(select(func.count(Document.id)).where(Document.project_id == bot_id))
+    if max_docs != float("inf") and existing + len(files) > max_docs:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Plan limit reached: max {int(max_docs)} documents per project (this project has {existing}).",
+        )
 
-        import magic
+    # Validate the whole batch first so a bad file doesn't leave half the batch uploaded
+    prepared = []
+    for file in files:
+        name = (file.filename or "upload").replace("/", "_").replace("\\", "_")
+        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        if ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext or name}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+            )
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail=f"'{name}' is empty.")
+        if len(content) > max_bytes:
+            raise HTTPException(status_code=413, detail=f"'{name}' exceeds the {limits['file_size_mb']}MB limit.")
+        prepared.append((name, content))
+
+    results = []
+    for name, content in prepared:
         mime = magic.from_buffer(content, mime=True)
-        storage_path = f"hosted/{bot_id}/{uuid.uuid4()}_{file.filename}"
+        storage_path = f"hosted/{bot_id}/{uuid.uuid4()}_{name}"
         await upload_file(content, storage_path, mime)
 
         doc = Document(
             id=str(uuid.uuid4()),
             project_id=bot_id,
-            filename=file.filename or "upload",
+            filename=name,
             storage_path=storage_path,
             file_size=len(content),
             mime_type=mime,
             status="pending",
         )
         db.add(doc)
-        await db.flush()
+        await db.commit()   # commit BEFORE queueing: the worker must be able to see this row
 
         await enqueue_ingest(
             document_id=doc.id,
@@ -225,7 +248,7 @@ async def upload_bot_doc(
             project_id=bot_id,
             user_id=user.id,
             file_bytes=content,
-            filename=file.filename or "upload",
+            filename=name,
             mime_type=mime,
         )
         results.append({"document_id": doc.id, "status": "processing"})
