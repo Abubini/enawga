@@ -172,7 +172,7 @@ services:
     ports:
       - "8003:8003"
     environment:
-      - HF_TOKEN==${HF_TOKEN}
+      - HF_TOKEN=${HF_TOKEN}
     entrypoint:
       - /bin/sh
       - -c
