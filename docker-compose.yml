@@ -172,11 +172,7 @@ services:
     ports:
       - "8003:8003"
     environment:
-<<<<<<< HEAD
       - HF_TOKEN==${HF_TOKEN}
-=======
-      - HF_TOKEN=${HF_TOKEN}
->>>>>>> 678967f (adjusting a cross lingual problem but strill amh doc with eng query not working)
     entrypoint:
       - /bin/sh
       - -c
