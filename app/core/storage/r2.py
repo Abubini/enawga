@@ -10,7 +10,7 @@ def get_r2_client():
         aws_access_key_id=settings.R2_ACCESS_KEY_ID,
         aws_secret_access_key=settings.R2_SECRET_ACCESS_KEY,
         config=Config(signature_version="s3v4"),
-        region_name="auto",
+        region_name=settings.R2_REGION,
     )
 
 

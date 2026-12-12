@@ -33,6 +33,9 @@ from app.core.rag.sse import sse_response
 
 from app.core.github_source import get_owned_github_repo, github_source_info
 
+from app.config import settings, PLAN_LIMITS, rate_limit, ALLOWED_EXTENSIONS
+BOT_TOKEN_EXPIRE_HOURS = settings.BOT_TOKEN_EXPIRE_HOURS
+
 router = APIRouter()
 BOT_TOKEN_EXPIRE_HOURS = 12
 # ── Public chat limits (tune for your traffic) ───────────────────────────────
@@ -51,13 +54,13 @@ def _create_bot_token(project_id: str) -> str:
             "type": "bot",
         },
         settings.SECRET_KEY,
-        algorithm="HS256",
+        algorithm=settings.JWT_ALGORITHM,
     )
 
 
 def _bot_token_is_valid(token: str, project_id: str) -> bool:
     try:
-        payload = jose_jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+        payload = jose_jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
     except JWTError:
         return False
     return payload.get("type") == "bot" and payload.get("sub") == project_id
@@ -375,7 +378,7 @@ async def verify_bot_password(
         raise HTTPException(status_code=400, detail="Bot has no password")
 
     ip = get_client_ip(request)
-    await check_rate_limit(f"ratelimit:botpw:{ip}:{bot.project_id}", limit=10, window_seconds=600)
+    await check_rate_limit(f"ratelimit:botpw:{ip}:{bot.project_id}", **rate_limit("bot_password"))
 
     if not verify_password(body.password, bot.password_hash):
         # 403 on purpose: a 401 would trigger the axios token-refresh/logout logic

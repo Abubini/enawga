@@ -1,8 +1,10 @@
+from app.config import settings
+
 def _base(title: str, body: str) -> str:
     return f"""
 <!DOCTYPE html>
 <html>
-<head><meta charset="utf-8"><title>{title}</title></head>
+<head><meta charset="utf-8"><title>{settings.APP_NAME}</title></head>
 <body style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:20px;color:#333;">
   <div style="background:#4F46E5;padding:20px;border-radius:8px 8px 0 0;">
     <h1 style="color:white;margin:0;font-size:20px;">RAG Support Platform</h1>
@@ -11,7 +13,7 @@ def _base(title: str, body: str) -> str:
     {body}
   </div>
   <p style="color:#999;font-size:12px;text-align:center;margin-top:20px;">
-    RAG Support Platform · Addis Ababa, Ethiopia
+    {settings.APP_NAME} · {settings.COMPANY_LOCATION}
   </p>
 </body>
 </html>
@@ -59,7 +61,7 @@ def renewal_reminder_email_html(name: str, plan: str, days: int) -> str:
     <h2>Hi {name},</h2>
     <p>Your <strong>{plan.title()} subscription</strong> expires in <strong>{days} day(s)</strong>.</p>
     <p>To continue using all features, please renew your subscription before it expires.</p>
-    <a href="https://app.yourdomain.com/billing" style="display:inline-block;background:#4F46E5;
+    <a href="{settings.FRONTEND_URL}/billing" style="display:inline-block;background:#4F46E5;
        color:white;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">
       Renew Now
     </a>

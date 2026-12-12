@@ -13,7 +13,7 @@ from app.core.auth.dependencies import get_current_active_user, require_plan
 from app.core.rag.vector_store import create_collection, delete_collection
 from app.services.github.connector import GitHubConnector, webhook_public_url, is_publicly_reachable
 from app.workers.jobs import enqueue_github_initial_ingest
-from app.config import PLAN_LIMITS
+from app.config import PLAN_LIMITS, settings
 from app.core.encryption import encrypt_value, decrypt_value
 
 from app.core.github_source import get_owned_github_repo, project_has_api, publish_flags, detach_publishing
@@ -32,7 +32,7 @@ router = APIRouter()
 async def _check_repo_limit(user: User, db: AsyncSession):
     count = await db.scalar(
         select(
-            __import__("sqlalchemy", fromlist=["func"]).func.count(GitHubRepo.id)
+            func.count(GitHubRepo.id)
         ).join(Project, GitHubRepo.project_id == Project.id).where(
             Project.user_id == user.id,
             Project.deleted_at.is_(None),
@@ -73,7 +73,7 @@ async def connect_repo(
     if not parsed:
         raise HTTPException(status_code=400, detail="That doesn't look like a GitHub repository link.")
     owner, repo_name = parsed
-    repo_url = f"https://github.com/{owner}/{repo_name}"
+    repo_url = f"{settings.GITHUB_WEB_URL}/{owner}/{repo_name}"
 
     already = await db.scalar(
         select(GitHubRepo.id).join(Project, GitHubRepo.project_id == Project.id).where(

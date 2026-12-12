@@ -10,11 +10,8 @@ import re
 
 
 def setup_cors(app: FastAPI):
-    origins = [
-        settings.FRONTEND_URL,
-        "http://localhost:3000",
-        "http://localhost:5173",
-    ] + settings.EXTRA_CORS_ORIGINS
+    # FRONTEND_URL is always allowed; CORS_ORIGINS / EXTRA_CORS_ORIGINS add more (duplicates removed, order kept)
+    origins = list(dict.fromkeys([settings.FRONTEND_URL, *settings.CORS_ORIGINS, *settings.EXTRA_CORS_ORIGINS]))
 
     app.add_middleware(
         CORSMiddleware,

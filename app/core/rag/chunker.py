@@ -3,14 +3,14 @@ import re
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 import tiktoken
+from app.config import settings
 
-CHUNK_SIZE = 512       # tokens
-CHUNK_OVERLAP = 64     # tokens
-MIN_CHUNK_SIZE = 50    # tokens
-
-GEEZ_CHUNK_SIZE = 1000     # characters (≈ 400 model tokens)
-GEEZ_CHUNK_OVERLAP = 120
-GEEZ_MIN_CHUNK = 150
+CHUNK_SIZE = settings.RAG_CHUNK_SIZE
+CHUNK_OVERLAP = settings.RAG_CHUNK_OVERLAP
+MIN_CHUNK_SIZE = settings.RAG_MIN_CHUNK_SIZE
+GEEZ_CHUNK_SIZE = settings.RAG_GEEZ_CHUNK_SIZE
+GEEZ_CHUNK_OVERLAP = settings.RAG_GEEZ_CHUNK_OVERLAP
+GEEZ_MIN_CHUNK = settings.RAG_GEEZ_MIN_CHUNK
 
 _encoding = tiktoken.get_encoding("cl100k_base")
 _GEEZ = re.compile(r"[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF\uAB00-\uAB2F]")

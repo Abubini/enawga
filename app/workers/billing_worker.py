@@ -14,11 +14,13 @@ from app.core.db.models import User, Subscription
 from app.core.email.sender import send_renewal_reminder_email
 from sqlalchemy import select
 
+from app.config import settings
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("billing_worker")
 
-REMINDER_DAYS = [7, 3, 1]  # Send reminder N days before expiry
-CHECK_INTERVAL_SECONDS = 3600  # Run every hour
+REMINDER_DAYS = settings.BILLING_REMINDER_DAYS  # Send reminder N days before expiry
+CHECK_INTERVAL_SECONDS = settings.BILLING_CHECK_INTERVAL_SECONDS  # Run every hour
 
 
 async def check_renewals():
@@ -56,7 +58,7 @@ async def check_renewals():
                         logger.error(f"Failed to send renewal email: {e}")
 
         # Downgrade expired subscriptions (with 3-day grace period)
-        grace_cutoff = now - timedelta(days=3)
+        grace_cutoff = now - timedelta(days=settings.BILLING_GRACE_DAYS)
         expired_result = await db.execute(
             select(Subscription).where(
                 Subscription.status == "active",

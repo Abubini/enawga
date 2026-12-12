@@ -23,13 +23,14 @@ from app.core.cleanup import sweep_expired_instant_sessions
 
 app.core import observability as obs
 
-SWEEP_INTERVAL_SECONDS = 600
+from app.workers.jobs import INGEST_QUEUE, GITHUB_QUEUE, CLEANUP_QUEUE
+
+SWEEP_INTERVAL_SECONDS = settings.INSTANT_SWEEP_INTERVAL_SECONDS
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ingest_worker")
 
-INGEST_QUEUE = "ingest"
-POLL_INTERVAL = 1.0
+POLL_INTERVAL = settings.INGEST_POLL_INTERVAL_SECONDS
 running = True
 
 
@@ -150,7 +151,7 @@ async def run_github_worker():
 
     while running:
         try:
-            job_raw = await redis.blpop("bull:github:wait", timeout=POLL_INTERVAL)
+            job_raw = await redis.blpop(f"bull:{GITHUB_QUEUE}:wait", timeout=POLL_INTERVAL)
             if job_raw:
                 _, job_json = job_raw
                 job = json.loads(job_json)
@@ -321,7 +322,7 @@ async def run_cleanup_worker():
 
     while running:
         try:
-            job_raw = await redis.blpop("bull:cleanup:wait", timeout=POLL_INTERVAL)
+            job_raw = await redis.blpop(f"bull:{CLEANUP_QUEUE}:wait", timeout=POLL_INTERVAL)
             if job_raw:
                 _, job_json = job_raw
                 job = json.loads(job_json)

@@ -13,9 +13,9 @@ from app.core import observability as obs
 
 logger = logging.getLogger(__name__)
 
-TRANSLATION_TIMEOUT = 15.0        # NLLB on CPU can need several seconds, especially for the first request
-CACHE_TTL_SECONDS = 7 * 24 * 3600  # the same question is translated once, not on every ask
-BREAKER_SECONDS = 30              # after a failure, skip translation briefly instead of making every user wait
+TRANSLATION_TIMEOUT = settings.TRANSLATION_TIMEOUT_SECONDS      # NLLB on CPU can need several seconds, especially for the first request
+CACHE_TTL_SECONDS = settings.TRANSLATION_CACHE_TTL_SECONDS  # the same question is translated once, not on every ask
+BREAKER_SECONDS = settings.TRANSLATION_BREAKER_SECONDS            # after a failure, skip translation briefly instead of making every user wait
 
 _down_until = 0.0
 _unsupported: set[tuple[str, str]] = set()

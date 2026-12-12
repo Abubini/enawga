@@ -22,7 +22,7 @@ async def send_verification_email(to: str, name: str, otp: str) -> None:
     from app.core.email.templates import verification_email_html
     await send_email(
         to=to,
-        subject="Verify your RAG Platform account",
+        subject=f"Verify your {settings.APP_NAME} account",
         html=verification_email_html(name, otp),
     )
 
@@ -31,7 +31,7 @@ async def send_password_reset_email(to: str, name: str, reset_url: str) -> None:
     from app.core.email.templates import password_reset_email_html
     await send_email(
         to=to,
-        subject="Reset your RAG Platform password",
+        subject=f"Reset your {settings.APP_NAME} password",
         html=password_reset_email_html(name, reset_url),
     )
 

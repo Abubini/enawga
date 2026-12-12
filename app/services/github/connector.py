@@ -9,13 +9,13 @@ from urllib.parse import urlparse
 
 from app.core import observability as obs
 
-GITHUB_API = "https://api.github.com"
+GITHUB_API = settings.GITHUB_API_URL
 DOC_EXTENSIONS = {".md", ".mdx", ".rst", ".txt"}
 DOC_DIRECTORIES = {"docs", "documentation", "doc", "wiki", "guides", "manual"}
 
 def webhook_public_url() -> str:
     """The address GitHub should call when someone pushes."""
-    base = getattr(settings, "PUBLIC_API_URL", "") or settings.FRONTEND_URL.replace("3000", "8000")
+    base = settings.PUBLIC_API_URL or settings.LOCAL_API_URL
     return f"{base.rstrip('/')}/webhooks/github"
 
 
@@ -51,7 +51,7 @@ class GitHubConnector:
         }
 
     async def _get(self, url: str) -> dict:
-        async with httpx.AsyncClient(timeout=100) as client:
+        async with settings.GITHUB_TIMEOUT_SECONDS as client:
             resp = await client.get(url, headers=self.headers)
             if resp.status_code == 401:
                 raise HTTPException(status_code=400, detail="Invalid GitHub token")
@@ -61,7 +61,7 @@ class GitHubConnector:
             return resp.json()
 
     async def _post(self, url: str, payload: dict) -> dict:
-        async with httpx.AsyncClient(timeout=100) as client:
+        async with settings.GITHUB_TIMEOUT_SECONDS as client:
             resp = await client.post(url, headers=self.headers, json=payload)
             resp.raise_for_status()
             return resp.json()
@@ -145,7 +145,7 @@ class GitHubConnector:
     @obs.traced("github_check_repo_access")
     async def check_repo_access(self, owner: str, repo: str) -> dict:
         """Step 1 of connecting: can this token see the repository? Returns the repository info."""
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with settings.GITHUB_ACCESS_CHECK_TIMEOUT_SECONDS as client:
             resp = await client.get(f"{GITHUB_API}/repos/{owner}/{repo}", headers=self.headers)
         if resp.status_code == 401:
             raise HTTPException(
@@ -173,7 +173,7 @@ class GitHubConnector:
     @obs.traced("github_discover_docs")
     async def discover_doc_files_checked(self, owner: str, repo: str, branch: str) -> list[str]:
         """Step 2: can the token read the files? Returns the documentation files found."""
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with settings.GITHUB_TREE_TIMEOUT_SECONDS as client:
             resp = await client.get(
                 f"{GITHUB_API}/repos/{owner}/{repo}/git/trees/{branch}?recursive=1", headers=self.headers
             )
@@ -220,7 +220,7 @@ class GitHubConnector:
         return data["id"]
 
     async def delete_webhook(self, owner: str, repo: str, webhook_id: int):
-        async with httpx.AsyncClient(timeout=100) as client:
+        async with settings.GITHUB_TIMEOUT_SECONDS as client:
             await client.delete(
                 f"{GITHUB_API}/repos/{owner}/{repo}/hooks/{webhook_id}",
                 headers=self.headers,

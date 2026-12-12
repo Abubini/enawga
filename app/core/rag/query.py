@@ -19,12 +19,13 @@ from app.core.rag.smalltalk import classify_smalltalk, strip_leading_social
 from app.core.usage import record_chat_turn
 from app.core.rag.markers import NO_ANSWER_MARKER
 from app.core.rag.retrieval import cross_lingual_retrieve
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-MAX_MESSAGE_CHARS = 2000
-HISTORY_MAX_MESSAGES = 16   # last 8 exchanges are sent to the model
-HISTORY_MAX_CHARS = 1200    # per message (long answers keep their beginning)
+MAX_MESSAGE_CHARS = settings.MAX_MESSAGE_CHARS
+HISTORY_MAX_MESSAGES = settings.HISTORY_MAX_MESSAGES  # last 8 exchanges are sent to the model
+HISTORY_MAX_CHARS = settings.HISTORY_MAX_CHARS  # per message (long answers keep their beginning)
 
 _background_tasks: set[asyncio.Task] = set()
 

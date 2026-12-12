@@ -3,6 +3,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from app.core.redis_client import get_redis
+from app.config import settings
 
 INGEST_QUEUE = "ingest"
 GITHUB_QUEUE = "github"
@@ -37,7 +38,7 @@ async def enqueue_ingest(
 ) -> str:
     # Store file bytes in Redis temporarily for worker pickup
     redis = await get_redis()
-    await redis.set(f"ingest_payload:{document_id}", file_bytes, ex=3600)
+    await redis.set(f"ingest_payload:{document_id}", file_bytes, ex=settings.INGEST_PAYLOAD_TTL_SECONDS)
 
     return await _enqueue(INGEST_QUEUE, "ingest_document", {
         "document_id": document_id,

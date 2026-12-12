@@ -103,9 +103,9 @@ class TelebirrClient:
             import httpx
             async with httpx.AsyncClient() as client:
                 resp = await client.post(
-                    "https://app.ethiotelecom.et/paying/PayWeb",
+                    settings.TELEBIRR_PAY_URL,
                     json={"appId": self.app_id, "ussd_detail": ussd_detail},
-                    timeout=10,
+                    timeout=settings.TELEBIRR_TIMEOUT_SECONDS,
                 )
             response = resp.json()
 

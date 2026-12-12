@@ -8,7 +8,7 @@ from sqlalchemy import and_, case, distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.config import PLAN_LIMITS
+from app.config import PLAN_LIMITS, rate_limit
 from app.core.analytics import (
     FAQ_DEFAULT_DAYS, FAQ_DEFAULT_MIN, FAQ_MIN_ALLOWED, faq_to_csv, load_faq, snippet, usage_totals,
 )
@@ -460,7 +460,7 @@ async def export_faq(
     db: AsyncSession = Depends(get_db),
 ):
     """CSV of frequently asked questions (asked at least `min_count` times). One project, or all of yours."""
-    await check_rate_limit(f"ratelimit:faqexport:{user.id}", limit=10, window_seconds=60, what="exports")
+    await check_rate_limit(f"ratelimit:faqexport:{user.id}", **rate_limit("faq_export"), what="exports")
     ctx = await _owned_project_ctx(db, user, project_id) if project_id else await _load_projects(db, user)
     projects = ctx["projects"]
     names = {p.namespace_id: p.name for p in projects}

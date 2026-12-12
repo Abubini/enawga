@@ -18,11 +18,11 @@ import random
 import re
 from typing import Any, Callable
 
-from app.config import settings
+from app.config import settings, APP_VERSION
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.1.0"
+
 _BASE = settings.LANGSMITH_PROJECT or "rag-platform"
 PROJECT_CHAT = f"{_BASE}-{settings.APP_ENV}-chat"
 PROJECT_INGEST = f"{_BASE}-{settings.APP_ENV}-ingest"

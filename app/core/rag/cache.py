@@ -8,10 +8,11 @@ import unicodedata
 from app.core.redis_client import get_redis
 
 from app.core import observability as obs
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-ANSWER_TTL_SECONDS = 6 * 3600  # safety net; the version bump below is the real invalidation
+ANSWER_TTL_SECONDS = settings.ANSWER_CACHE_TTL_SECONDS  # safety net; the version bump below is the real invalidation
 
 # Messages whose meaning depends on the conversation. Never cached (could leak one user's chat to another).
 _CONVERSATION_REFS = re.compile(

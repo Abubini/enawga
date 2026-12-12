@@ -21,6 +21,9 @@ from app.core.auth.jwt import decode_access_token
 from app.core.rag.sse import sse_response
 from app.middleware.rate_limit import rate_limit_by_ip, check_rate_limit, get_client_ip
 
+from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS, rate_limit
+SESSION_TTL = settings.INSTANT_SESSION_TTL_SECONDS
+
 router = APIRouter()
 
 SESSION_TTL = 7200  # 2 hours
@@ -43,7 +46,7 @@ async def upload_files(
     files: list[UploadFile] = File(...),
     db: AsyncSession = Depends(get_db),
 ):
-    await rate_limit_by_ip(request, "upload", limit=50, window_seconds=3600)
+    rate_limit_by_ip(request, "upload", **rate_limit("instant_upload"))
 
     if len(files) > 1:
         raise HTTPException(status_code=400, detail="Free tier allows 1 file per session")
@@ -71,7 +74,7 @@ async def upload_files(
         type="instant",
         namespace_id=namespace_id,
         status="processing",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=2),
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=SESSION_TTL),
     )
     db.add(project)
     await db.flush()

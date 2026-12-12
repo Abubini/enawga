@@ -32,7 +32,7 @@ async def create_collection(namespace_id: str) -> None:
     if not exists:
         await client.create_collection(
             collection_name=namespace_id,
-            vectors_config=VectorParams(size=1024, distance=Distance.COSINE),
+            vectors_config=VectorParams(size=settings.EMBEDDING_DIMENSION, distance=Distance.COSINE),
         )
     # Filters on these fields (delete one document's chunks, drop stale chunks) need an index on stricter Qdrant setups.
     for field in ("document_id", "source_file"):

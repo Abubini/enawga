@@ -14,14 +14,16 @@ from app.core.redis_client import get_redis
 
 from app.core import observability as obs
 
+from app.config import settings
+
 logger = logging.getLogger(__name__)
 
-LANG_SHARE_MIN = 0.15          # a language counts as "a language of the documents" at 15% of the chunks
-MAX_TRANSLATIONS = 2           # never translate a question into more than 2 languages (cost / latency)
-PROFILE_TTL_SECONDS = 3600
+LANG_SHARE_MIN = settings.RAG_LANG_SHARE_MIN        # a language counts as "a language of the documents" at 15% of the chunks
+MAX_TRANSLATIONS = settings.RAG_MAX_TRANSLATIONS          # never translate a question into more than 2 languages (cost / latency)
+PROFILE_TTL_SECONDS = settings.NAMESPACE_PROFILE_TTL_SECONDS
 
 
-def fuse_rankings(rankings: list[list[dict]], k: int = 60, top: int = 20) -> list[dict]:
+def fuse_rankings(rankings: list[list[dict]], k: int = settings.RAG_RRF_K, top: int = settings.RAG_RETRIEVAL_TOP_K) -> list[dict]:
     """Merge any number of ranked lists with Reciprocal Rank Fusion. Returns the best `top`, with an rrf_score."""
     scores: dict[str, float] = {}
     chunk_map: dict[str, dict] = {}
@@ -43,12 +45,12 @@ def fuse_rankings(rankings: list[list[dict]], k: int = 60, top: int = 20) -> lis
     return fused
 
 
-def reciprocal_rank_fusion(dense_results: list[dict], sparse_results: list[dict], k: int = 60) -> list[dict]:
-    return fuse_rankings([dense_results, sparse_results], k=k, top=20)
+def reciprocal_rank_fusion(dense_results, sparse_results, k: int = settings.RAG_RRF_K) -> list[dict]:
+    return fuse_rankings([dense_results, sparse_results], k=k, top=settings.RAG_RETRIEVAL_TOP_K)
 
 
 @obs.traced("hybrid_retrieve")
-async def hybrid_retrieve(namespace_id: str, query: str, lang: str = "en", top_k: int = 20) -> list[dict]:
+async def hybrid_retrieve(namespace_id, query, lang="en", top_k: int = settings.RAG_RETRIEVAL_TOP_K):
     """Vector search + keyword search for ONE phrasing of the question."""
     query_vector = await embed_query(query)
     dense, sparse = await asyncio.gather(
@@ -90,7 +92,7 @@ async def get_namespace_languages(namespace_id: str) -> list[str]:
 
 @obs.traced("cross_lingual_retrieve")
 async def cross_lingual_retrieve(
-    namespace_id: str, query: str, query_lang: str, top_k: int = 20, source_langs: list[str] | None = None,
+    namespace_id: str, query: str, query_lang: str, top_k: int = settings.RAG_RETRIEVAL_TOP_K, source_langs: list[str] | None = None,
 ) -> tuple[list[dict], dict[str, str]]:
     """
     Find the best passages even when the question and the documents are in different languages.

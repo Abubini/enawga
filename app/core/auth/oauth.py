@@ -1,8 +1,8 @@
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from app.config import settings
 
-GOOGLE_CONF_URL = "https://accounts.google.com/.well-known/openid-configuration"
-GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
+GOOGLE_CONF_URL = settings.GOOGLE_CONF_URL
+GOOGLE_USERINFO_URL = settings.GOOGLE_USERINFO_URL
 
 
 def get_google_client() -> AsyncOAuth2Client:

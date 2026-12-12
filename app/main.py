@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from app.config import settings
 from app.core.db.database import engine
 from app.core.redis_client import close_redis
-from app.middleware.cors import setup_cors, SecurityHeadersMiddleware, RequestIdMiddleware
+from app.middleware.cors import setup_cors, SecurityHeadersMiddleware, RequestIdMiddleware, PublicApiCORSMiddleware
 
 from app.core import observability
 
@@ -39,22 +39,26 @@ from app.mcp_server.sse_router import router as mcp_router
 from app.routers.dashboard import router as dashboard_router
 
 
-from app.middleware.cors import setup_cors, SecurityHeadersMiddleware, RequestIdMiddleware, PublicApiCORSMiddleware
 
-logging.basicConfig(level=logging.INFO if settings.APP_ENV != "production" else logging.WARNING)
+from app.config import settings, APP_VERSION, validate_settings
+
+logging.basicConfig(
+    level=(settings.LOG_LEVEL or ("WARNING" if settings.APP_ENV == "production" else "INFO")).upper()
+)
 logger = logging.getLogger(__name__)
 
 
 if settings.SENTRY_DSN:
     sentry_sdk.init(
         dsn=settings.SENTRY_DSN,
-        traces_sample_rate=0.1,
+        traces_sample_rate=settings.SENTRY_TRACES_SAMPLE_RATE,
         environment=settings.APP_ENV,
     )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_settings()  # fail fast on an unsafe production configuration
     logger.info("Starting RAG Platform API...")
     # Warm up connections
     from app.core.rag.language import _get_model
@@ -68,9 +72,9 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(
-        title="RAG Support Service Platform",
-        description="Multilingual AI-powered customer support platform",
-        version="1.1.0",
+        title=settings.APP_NAME,
+        description=settings.APP_DESCRIPTION,
+        version=APP_VERSION,
         docs_url="/docs" if settings.SHOW_DOCS else None,
         redoc_url="/redoc" if settings.SHOW_DOCS else None,
         lifespan=lifespan,
@@ -124,11 +128,11 @@ def create_app() -> FastAPI:
     # ── Health ────────────────────────────────────────────────────────────────
     @app.get("/health", tags=["Health"])
     async def health():
-        return {"status": "ok", "version": "1.1.0", "env": settings.APP_ENV, "tracing": observability.ENABLED}
+        return {"status": "ok", "version": APP_VERSION, "env": settings.APP_ENV, "tracing": observability.ENABLED}
 
     @app.get("/", tags=["Health"])
     async def root():
-        return {"name": "RAG Support Service Platform", "docs": "/docs"}
+        return {"name": settings.APP_NAME, "docs": "/docs"}
 
     # ── Global exception handler ──────────────────────────────────────────────
     @app.exception_handler(Exception)

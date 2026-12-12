@@ -10,9 +10,11 @@ from app.core import observability as obs
 
 logger = logging.getLogger(__name__)
 
-CONFIDENCE_THRESHOLD = 0.35        # same-language, well-supported languages
-WEAK_THRESHOLD = 0.2               # cross-language or lower-resource pairs (scores are naturally lower)
-MAX_RERANK_CANDIDATES = 24
+CONFIDENCE_THRESHOLD = settings.CONFIDENCE_THRESHOLD              # same-language, well-supported languages
+WEAK_THRESHOLD = settings.WEAK_CONFIDENCE_THRESHOLD              # cross-language or lower-resource pairs (scores are naturally lower)
+MAX_RERANK_CANDIDATES = settings.RERANK_MAX_CANDIDATES
+BLEND = settings.RERANK_BLEND
+
 
 # Languages the models are strong in. EVERY other language (known or not) is treated as "weak" automatically,
 # so nothing has to be listed to make a new language work.
@@ -20,7 +22,6 @@ HIGH_RESOURCE = {
     "en", "es", "fr", "de", "it", "pt", "nl", "ru", "zh", "ja", "ko", "ar", "tr", "pl", "vi", "id", "hi",
     "uk", "sv", "cs", "ro", "el", "fa", "he", "th", "fi",
 }
-BLEND = 0.3
 
 
 def chunk_language(chunk: dict) -> str:

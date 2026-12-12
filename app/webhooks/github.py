@@ -15,7 +15,7 @@ from app.core.rag.llm import suggest_affected_doc
 from app.workers.jobs import enqueue_github_incremental_ingest
 from app.core.email.sender import send_code_change_notification_email
 
-from app.services.github.connector import is_doc_path
+from app.services.github.connector import is_doc_path, DOC_EXTENSIONS
 
 router = APIRouter()
 

@@ -8,10 +8,9 @@ from app.core.rag.chunker import chunk_sections
 from app.core.rag.language import detect_language
 from app.core.rag.embedder import embed_texts
 from app.core.rag.vector_store import create_collection, upsert_chunks, delete_document_points
-from app.core.rag.bm25 import build_bm25_index
+from app.core.rag.bm25 import build_bm25_index, rebuild_bm25_from_qdrant
 from app.core.redis_client import get_redis
 
-from app.core.rag.bm25 import rebuild_bm25_from_qdrant
 
 logger = logging.getLogger(__name__)
 

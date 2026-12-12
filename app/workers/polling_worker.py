@@ -12,16 +12,18 @@ from datetime import datetime, timezone
 from app.core.db.database import AsyncSessionLocal
 from app.core.db.models import GitHubRepo, Project
 from app.core.encryption import decrypt_value
-from app.services.github.connector import GitHubConnector
+from app.services.github.connector import GitHubConnector, is_doc_path, GITHUB_API
 from app.workers.jobs import enqueue_github_incremental_ingest
 from sqlalchemy import select
 
-from app.services.github.connector import GitHubConnector, is_doc_path
+
+from app.config import settings
+
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("polling_worker")
 
-POLL_CHECK_INTERVAL = 60  # seconds between scans
+OLL_CHECK_INTERVAL = settings.GITHUB_POLL_INTERVAL_SECONDS  # seconds between scans
 
 
 async def poll_repos():
@@ -49,7 +51,7 @@ async def check_repo(repo: GitHubRepo):
     branch = repo_info.get("default_branch", "main")
 
     branch_data = await connector._get(
-        f"https://api.github.com/repos/{repo.owner}/{repo.repo_name}/branches/{branch}"
+        f"{GITHUB_API}/repos/{repo.owner}/{repo.repo_name}/branches/{branch}"
     )
     latest_sha = branch_data["commit"]["sha"]
 
@@ -61,7 +63,7 @@ async def check_repo(repo: GitHubRepo):
     # Get changed files between old and new commit
     if repo.last_commit_sha:
         compare_data = await connector._get(
-            f"https://api.github.com/repos/{repo.owner}/{repo.repo_name}/compare/{repo.last_commit_sha}...{latest_sha}"
+            f"{GITHUB_API}/repos/{repo.owner}/{repo.repo_name}/compare/{repo.last_commit_sha}...{latest_sha}"
         )
         all_files = [f["filename"] for f in compare_data.get("files", [])]
     else:

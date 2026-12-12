@@ -7,8 +7,8 @@ from app.config import settings
 from app.core import observability as obs
 
 logger = logging.getLogger(__name__)
-BATCH_SIZE = 32
-MAX_RETRIES = 3
+BATCH_SIZE = settings.EMBED_BATCH_SIZE
+MAX_RETRIES = settings.EMBED_MAX_RETRIES
 
 @obs.traced("embed_texts")
 async def embed_texts(texts: list[str]) -> list[list[float]]:

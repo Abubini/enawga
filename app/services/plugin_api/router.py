@@ -25,11 +25,10 @@ from app.core.rag.query import run_query_pipeline
 from app.core.rag.vector_store import create_collection, delete_collection
 from app.middleware.rate_limit import check_rate_limit
 from app.workers.jobs import enqueue_ingest
-from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS
+from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS, , rate_limit
 
 from app.core.rag.sse import sse_response
 
-from app.core.rag.sse import sse_response
 from app.middleware.rate_limit import check_rate_limit, get_client_ip
 from app.services.plugin_api.widget import WIDGET_JS
 
@@ -41,6 +40,8 @@ from app.core.github_source import get_owned_github_repo, github_source_info, pr
 from sqlalchemy import delete as sql_delete
 
 from app.core import observability as obs
+
+MAX_FILES_PER_REQUEST = settings.MAX_FILES_PER_REQUEST
 
 router = APIRouter()
 v1_router = APIRouter()  # /v1/* developer endpoints
@@ -174,7 +175,7 @@ async def get_project_from_secret_key(
         raise HTTPException(status_code=404, detail="Project not found")
 
     api_key.last_used_at = datetime.now(timezone.utc)
-    await check_rate_limit(f"ratelimit:apimgmt:{project.id}", limit=120, window_seconds=60, what="requests")
+    await check_rate_limit(f"ratelimit:apimgmt:{project.id}", **rate_limit("api_management"), what="requests")
     return project
 
 
@@ -559,7 +560,7 @@ async def v1_upload_documents(
     project: Project = Depends(get_project_from_secret_key),
     db: AsyncSession = Depends(get_db),
 ):
-    await check_rate_limit(f"ratelimit:apiupload:{project.id}", limit=20, window_seconds=60, what="uploads")
+    await check_rate_limit(f"ratelimit:apiupload:{project.id}", **rate_limit("api_upload"), what="uploads")
     user = await db.get(User, project.user_id)
     return await _ingest_uploads(project, user, files, db)
 

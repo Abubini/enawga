@@ -175,7 +175,7 @@ async def stream_answer(
     messages.extend(chat_history)
     messages.append({"role": "user", "content": user_message})
     async for token in _stream(
-        messages, model=settings.GROQ_MODEL, usage=usage, temperature=0.3, trace=trace, name="generate_answer"
+        messages, model=settings.GROQ_MODEL, usage=usage, temperature=settings.LLM_ANSWER_TEMPERATURE, trace=trace, name="generate_answer"
     ):
         yield token
 
@@ -223,7 +223,7 @@ async def stream_smalltalk(
     messages.extend(chat_history[-6:])
     messages.append({"role": "user", "content": user_message})
     async for token in _stream(
-        messages, model=settings.GROQ_FAST_MODEL, usage=usage, temperature=0.8, max_tokens=200,
+        messages, model=settings.GROQ_FAST_MODEL, usage=usage, temperature=settings.LLM_SMALLTALK_TEMPERATURE, max_tokens=settings.LLM_SMALLTALK_MAX_TOKENS,
         trace=trace, name="generate_smalltalk",
     ):
         yield token
@@ -257,8 +257,8 @@ async def rewrite_query_checked(
             response = await client.chat.completions.create(
                 model=settings.GROQ_FAST_MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=200,
-                timeout=5,
+                max_tokens=settings.LLM_REWRITE_MAX_TOKENS,
+                timeout=settings.LLM_REWRITE_TIMEOUT_SECONDS,
             )
             resp_usage = getattr(response, "usage", None)
             if usage is not None and resp_usage:
