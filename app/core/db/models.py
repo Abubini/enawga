@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from sqlalchemy import (
     String, Boolean, Integer, BigInteger, DateTime, Text,
-    ForeignKey, Numeric, UniqueConstraint, Float
+    ForeignKey, Numeric, UniqueConstraint, Float, Index, text
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -60,6 +60,7 @@ class Project(Base):
     hosted_bot: Mapped["HostedBot | None"] = relationship("HostedBot", back_populates="project", uselist=False)
     api_keys: Mapped[list["APIKey"]] = relationship("APIKey", back_populates="project")
     github_repo: Mapped["GitHubRepo | None"] = relationship("GitHubRepo", back_populates="project", uselist=False)
+    api_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
 
 
 class Document(Base):
@@ -137,6 +138,8 @@ class GitHubRepo(Base):
     project: Mapped["Project"] = relationship("Project", back_populates="github_repo")
     doc_files: Mapped[list["GitHubDocFile"]] = relationship("GitHubDocFile", back_populates="repo")
     commit_events: Mapped[list["GitHubCommitEvent"]] = relationship("GitHubCommitEvent", back_populates="repo")
+    sync_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    needs_sync: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
 
 class GitHubDocFile(Base):
@@ -215,6 +218,10 @@ class MonthlyUsage(Base):
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
+    __table_args__ = (
+        Index("uq_subscriptions_one_active", "user_id", unique=True, postgresql_where=text("status = 'active'")),
+        Index("uq_subscriptions_one_scheduled", "user_id", unique=True, postgresql_where=text("status = 'scheduled'")),
+    )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=gen_uuid)
     user_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id"), nullable=False, index=True)
@@ -229,6 +236,9 @@ class Subscription(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     user: Mapped["User"] = relationship("User", back_populates="subscriptions")
+    billing_cycle: Mapped[str] = mapped_column(String(10), default="monthly", server_default="monthly", nullable=False)
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reminders_sent: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}", nullable=False)
 
 
 class Notification(Base):

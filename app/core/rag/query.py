@@ -21,6 +21,8 @@ from app.core.rag.markers import NO_ANSWER_MARKER
 from app.core.rag.retrieval import cross_lingual_retrieve
 from app.config import settings
 
+from app.core.quota import ensure_quota
+
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = settings.MAX_MESSAGE_CHARS
@@ -169,7 +171,8 @@ async def run_query_pipeline(
         raise HTTPException(status_code=400, detail="Message is empty.")
     if len(user_message) > MAX_MESSAGE_CHARS:
         raise HTTPException(status_code=400, detail=f"Message is too long (max {MAX_MESSAGE_CHARS} characters).")
-
+    
+    await ensure_quota(user_id)
     history = _clean_history(chat_history)
     trace_meta = trace_meta or {}
 

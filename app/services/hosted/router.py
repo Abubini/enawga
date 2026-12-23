@@ -33,6 +33,8 @@ from app.core.rag.sse import sse_response
 
 from app.core.github_source import get_owned_github_repo, github_source_info
 
+from app.core.entitlements import require_bot_live, require_project_live
+
 from app.config import settings, PLAN_LIMITS, rate_limit, ALLOWED_EXTENSIONS
 BOT_TOKEN_EXPIRE_HOURS = settings.BOT_TOKEN_EXPIRE_HOURS
 
@@ -105,6 +107,7 @@ async def _check_bot_limit(user: User, db: AsyncSession):
 async def _create_bot_from_github(body: CreateBotRequest, user: User, db: AsyncSession):
     """Publish a connected GitHub repo as a hosted chatbot: same project, a chatbot on top. No new project is created."""
     repo, project = await get_owned_github_repo(db, user, body.github_repo_id)
+    await require_project_live(db, user, project)
     if await db.scalar(select(HostedBot).where(HostedBot.project_id == project.id)):
         raise HTTPException(status_code=409, detail="This repository already has a hosted chatbot.")
 
@@ -201,6 +204,7 @@ async def upload_bot_doc(
     project = await db.get(Project, bot_id)
     if not project or project.user_id != user.id or project.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Bot not found")
+    await require_project_live(db, user, project)
 
     if project.type == "github":
         raise HTTPException(
@@ -296,6 +300,7 @@ async def update_bot_settings(
     bot = await db.scalar(select(HostedBot).where(HostedBot.project_id == bot_id))
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
+    await require_bot_live(db, project)
 
     if body.name is not None:
         if body.name != bot.name:

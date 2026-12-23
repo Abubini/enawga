@@ -1,7 +1,7 @@
 """Internal admin endpoints — protected by admin secret header."""
 from fastapi import APIRouter, Depends, HTTPException, Header
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, text
+from sqlalchemy import select, func, text, update
 from datetime import datetime, timezone
 
 from app.core.db.database import get_db
@@ -78,10 +78,15 @@ async def admin_set_plan(
     from app.config import PLAN_HIERARCHY
     if plan not in PLAN_HIERARCHY:
         raise HTTPException(status_code=400, detail=f"Invalid plan: {plan}")
-    user = await db.get(User, user_id)
+    from app.core import billing
+    user = await billing.lock_user(db, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    user.plan = plan
+    # The admin's choice replaces any subscription, otherwise the old one would block a new one
+    await db.execute(update(Subscription)
+                     .where(Subscription.user_id == user_id, Subscription.status.in_(("active", "scheduled")))
+                     .values(status="cancelled"))
+    await billing.apply_plan(db, user, plan)
     return {"user_id": user_id, "plan": plan}
 
 

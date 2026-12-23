@@ -1,4 +1,5 @@
 from app.config import settings
+from html import escape
 
 def _base(title: str, body: str) -> str:
     return f"""
@@ -56,20 +57,23 @@ def plan_activation_email_html(name: str, plan: str, expires_at: str) -> str:
     return _base(f"{plan.title()} Plan Activated", body)
 
 
-def renewal_reminder_email_html(name: str, plan: str, days: int) -> str:
+def renewal_reminder_email_html(name: str, plan: str, when: str, cancelled: bool = False) -> str:
+    if cancelled:
+        action, note = "Resume plan", "You cancelled this plan, so your account moves to Free when it ends."
+    else:
+        action = "Renew now"
+        note = (f"If you don't renew, your account moves to the Free plan "
+                f"{settings.BILLING_GRACE_DAYS} days after the end date.")
     body = f"""
-    <h2>Hi {name},</h2>
-    <p>Your <strong>{plan.title()} subscription</strong> expires in <strong>{days} day(s)</strong>.</p>
-    <p>To continue using all features, please renew your subscription before it expires.</p>
-    <a href="{settings.FRONTEND_URL}/billing" style="display:inline-block;background:#4F46E5;
+    <h2>Hi {escape(name)},</h2>
+    <p>Your <strong>{plan.title()} plan</strong> ends in <strong>{when}</strong>.</p>
+    <a href="{settings.FRONTEND_URL}/app/billing" style="display:inline-block;background:#4F46E5;
        color:white;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">
-      Renew Now
+      {action}
     </a>
-    <p style="color:#666;margin-top:20px;">
-      If you don't renew, your account will be downgraded to the Free plan after a 3-day grace period.
-    </p>
+    <p style="color:#666;margin-top:20px;">{note}</p>
     """
-    return _base("Subscription Renewal Reminder", body)
+    return _base("Subscription reminder", body)
 
 
 def code_change_notification_html(
@@ -85,3 +89,11 @@ def code_change_notification_html(
     <p><strong>Suggested doc to update:</strong> <code>{suggested_doc}</code></p>
     """
     return _base(f"[{repo}] Docs may need updating", body)
+
+def usage_alert_email_html(name: str, title: str, text: str) -> str:
+    body = f"""
+    <h2>Hi {escape(name)},</h2>
+    <p>{text}</p>
+    <p><a href="{settings.FRONTEND_URL}/app/billing">View plans</a></p>
+    """
+    return _base(title, body)

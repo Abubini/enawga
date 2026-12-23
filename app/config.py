@@ -108,6 +108,8 @@ class Settings(BaseSettings):
     BILLING_CHECK_INTERVAL_SECONDS: int = 3600
     BILLING_REMINDER_DAYS: List[int] = [7, 3, 1]  # send a renewal reminder N days before expiry
     BILLING_GRACE_DAYS: int = 3  # keep paid features this long after a subscription expires
+    BILLING_RENEWAL_WINDOW_DAYS: int = 7  # the same plan can be renewed this many days before it ends
+    BILLING_PAYMENT_ENABLED: bool = False  # False = users subscribe without paying (until Telebirr is ready)
 
     # ── Authentication ─────────────────────────────────────────────────────────
     JWT_ALGORITHM: str = "HS256"

@@ -45,14 +45,16 @@ async def send_plan_activation_email(to: str, name: str, plan: str, expires_at: 
     )
 
 
-async def send_renewal_reminder_email(to: str, name: str, plan: str, days_until_expiry: int) -> None:
+async def send_renewal_reminder_email(
+    to: str, name: str, plan: str, days_until_expiry: int, cancelled: bool = False,
+) -> None:
     from app.core.email.templates import renewal_reminder_email_html
+    when = "1 day" if days_until_expiry == 1 else f"{days_until_expiry} days"
     await send_email(
         to=to,
-        subject=f"Your {plan.title()} subscription renews in {days_until_expiry} days",
-        html=renewal_reminder_email_html(name, plan, days_until_expiry),
+        subject=f"Your {plan.title()} plan ends in {when}",
+        html=renewal_reminder_email_html(name, plan, when, cancelled),
     )
-
 
 async def send_code_change_notification_email(
     to: str,
@@ -68,3 +70,7 @@ async def send_code_change_notification_email(
         subject=f"[{repo_name}] Code changed — docs may need updating",
         html=code_change_notification_html(name, repo_name, commit_message, changed_files, suggested_doc),
     )
+
+async def send_usage_alert_email(to: str, name: str, title: str, text: str) -> None:
+    from app.core.email.templates import usage_alert_email_html
+    await send_email(to=to, subject=title, html=usage_alert_email_html(name, title, text))

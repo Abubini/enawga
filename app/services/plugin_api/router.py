@@ -25,7 +25,7 @@ from app.core.rag.query import run_query_pipeline
 from app.core.rag.vector_store import create_collection, delete_collection
 from app.middleware.rate_limit import check_rate_limit
 from app.workers.jobs import enqueue_ingest
-from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS, , rate_limit
+from app.config import settings, PLAN_LIMITS, ALLOWED_EXTENSIONS, rate_limit
 
 from app.core.rag.sse import sse_response
 
@@ -40,6 +40,8 @@ from app.core.github_source import get_owned_github_repo, github_source_info, pr
 from sqlalchemy import delete as sql_delete
 
 from app.core import observability as obs
+
+from app.core.entitlements import require_api_live, require_project_live
 
 MAX_FILES_PER_REQUEST = settings.MAX_FILES_PER_REQUEST
 
@@ -173,6 +175,10 @@ async def get_project_from_secret_key(
     project = await db.get(Project, api_key.project_id)
     if not project or project.deleted_at is not None or project.type not in ("api", "github"):
         raise HTTPException(status_code=404, detail="Project not found")
+    
+    require_api_live(project)
+    if not owner or owner.plan == "free":
+        raise HTTPException(status_code=403, detail="This project's subscription is not active")
 
     api_key.last_used_at = datetime.now(timezone.utc)
     await check_rate_limit(f"ratelimit:apimgmt:{project.id}", **rate_limit("api_management"), what="requests")
@@ -267,6 +273,8 @@ async def _ingest_uploads(project: Project, user: User, files: list[UploadFile],
 async def _enable_api_on_github(body: CreateProjectRequest, user: User, db: AsyncSession) -> APIProjectResponse:
     """Publish a connected GitHub repo as a Plug & Play API: same project, new keys. No new project is created."""
     repo, project = await get_owned_github_repo(db, user, body.github_repo_id)
+    await require_project_live(db, user, project)
+    project.api_active = True
     if await project_has_api(db, project.id):
         raise HTTPException(status_code=409, detail="The Plug & Play API is already enabled for this repository.")
 
@@ -341,6 +349,7 @@ async def upload_project_doc(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id or project.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Project not found")
+    await require_project_live(db, user, project)
     return await _ingest_uploads(project, user, files, db)
 
 
@@ -418,6 +427,7 @@ async def create_api_key(
         raise HTTPException(status_code=404, detail="Project not found")
     
     await _require_api_enabled(project, db)
+    require_api_live(project)
 
     raw_key, key_hash, key_prefix = _generate_api_key(is_public=False)
     api_key = APIKey(
@@ -464,6 +474,7 @@ async def rotate_public_key(
     project = await db.get(Project, project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
+    require_api_live(project)
     return {"key": await _ensure_public_key(project_id, db, rotate=True)}
 
 @router.get("/projects/{project_id}/embed-script", response_class=PlainTextResponse)
@@ -478,6 +489,7 @@ async def get_embed_script(
         raise HTTPException(status_code=404, detail="Project not found")
     
     await _require_api_enabled(project, db)
+    require_api_live(project)
 
     public_key = await _ensure_public_key(project_id, db)
     api_url = (getattr(settings, "PUBLIC_API_URL", "") or str(request.base_url)).rstrip("/")

@@ -8,6 +8,8 @@ from fastapi import APIRouter, Request, HTTPException, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+from app.config import settings
+
 from app.core.db.database import get_db
 from app.core.db.models import GitHubRepo, GitHubDocFile, GitHubCommitEvent, Project, Notification
 from app.core.encryption import decrypt_value
@@ -63,7 +65,8 @@ async def github_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     })
 
     # Find matching repo
-    repo = await db.scalar(select(GitHubRepo).where(GitHubRepo.repo_url == repo_url))
+    repo = await db.scalar(select(GitHubRepo).where(
+        GitHubRepo.repo_url == repo_url, GitHubRepo.sync_active.is_(True)))
     if not repo:
         return {"message": "Repo not tracked"}
 
@@ -132,7 +135,7 @@ async def github_webhook(request: Request, db: AsyncSession = Depends(get_db)):
             type="code_change",
             title=f"Code changed in {repo.repo_name}",
             body=f"{len(code_files)} source file(s) changed. Docs may need updating.",
-            metadata={
+            notification_metadata={
                 "repo_id": repo.id,
                 "repo_name": repo.repo_name,
                 "commit_sha": commit_sha,
@@ -170,6 +173,9 @@ async def github_webhook(request: Request, db: AsyncSession = Depends(get_db)):
 @router.post("/telebirr")
 async def telebirr_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     """Telebirr payment notification callback."""
+        # This callback does not verify Telebirr's signature yet, so it must stay closed until payments go live.
+    if not settings.BILLING_PAYMENT_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
     from app.core.db.models import Subscription
     from sqlalchemy import select
 

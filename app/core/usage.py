@@ -8,6 +8,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.db.database import AsyncSessionLocal
 from app.core.db.models import ChatLog, MonthlyUsage
+from app.core.email.sender import send_usage_alert_email
+from app.core.quota import add_usage_alert
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ async def record_chat_turn(
     user_id: str | None = None,
 ) -> None:
     """Uses its own DB session because it runs after the streaming response has finished."""
+    alert = None
     try:
         async with AsyncSessionLocal() as db:
             if session_id:
@@ -55,8 +58,11 @@ async def record_chat_turn(
                         "updated_at": func.now(),
                     },
                 )
-                await db.execute(stmt)
+                total = (await db.execute(stmt.returning(MonthlyUsage.total_tokens))).scalar_one()
+                alert = await add_usage_alert(db, user_id, total - tokens_used, total)
 
             await db.commit()
+        if alert:
+            await send_usage_alert_email(*alert)
     except Exception:
         logger.exception("Failed to record chat usage")

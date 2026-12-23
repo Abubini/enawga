@@ -13,17 +13,16 @@ from app.core.db.database import AsyncSessionLocal
 from app.core.db.models import GitHubRepo, Project
 from app.core.encryption import decrypt_value
 from app.services.github.connector import GitHubConnector, is_doc_path, GITHUB_API
-from app.workers.jobs import enqueue_github_incremental_ingest
-from sqlalchemy import select
 
-
+from sqlalchemy import or_, select
+from app.workers.jobs import enqueue_github_incremental_ingest, enqueue_github_initial_ingest
 from app.config import settings
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("polling_worker")
 
-OLL_CHECK_INTERVAL = settings.GITHUB_POLL_INTERVAL_SECONDS  # seconds between scans
+POLL_CHECK_INTERVAL = settings.GITHUB_POLL_INTERVAL_SECONDS  # seconds between scans
 
 
 async def poll_repos():
@@ -31,7 +30,10 @@ async def poll_repos():
         result = await db.execute(
             select(GitHubRepo)
             .join(Project, GitHubRepo.project_id == Project.id)
-            .where(GitHubRepo.tracking_mode == "polling", Project.deleted_at.is_(None))
+            .where(
+                GitHubRepo.sync_active.is_(True), Project.deleted_at.is_(None),
+                or_(GitHubRepo.tracking_mode == "polling", GitHubRepo.needs_sync.is_(True)),
+            )
         )
         repos = result.scalars().all()
 
@@ -54,6 +56,10 @@ async def check_repo(repo: GitHubRepo):
         f"{GITHUB_API}/repos/{repo.owner}/{repo.repo_name}/branches/{branch}"
     )
     latest_sha = branch_data["commit"]["sha"]
+
+    if repo.needs_sync:  # resumed after a pause: full sync (unchanged files are skipped)
+        await resume_sync(repo, connector, github_token, branch, latest_sha)
+        return
 
     if latest_sha == repo.last_commit_sha:
         return  # No new commits
@@ -95,6 +101,21 @@ async def check_repo(repo: GitHubRepo):
         repo_obj = await db.get(GitHubRepo, repo.id)
         if repo_obj:
             repo_obj.last_commit_sha = latest_sha
+        await db.commit()
+
+async def resume_sync(repo: GitHubRepo, connector, github_token: str, branch: str, latest_sha: str):
+    doc_files = await connector.discover_doc_files_checked(repo.owner, repo.repo_name, branch)
+    async with AsyncSessionLocal() as db:
+        project = await db.get(Project, repo.project_id)
+        repo_obj = await db.get(GitHubRepo, repo.id)
+        if not project or not repo_obj:
+            return
+        await enqueue_github_initial_ingest(
+            repo_id=repo.id, project_id=project.id, namespace_id=project.namespace_id,
+            owner=repo.owner, repo_name=repo.repo_name, doc_files=doc_files, github_token=github_token,
+        )
+        repo_obj.needs_sync = False
+        repo_obj.last_commit_sha = latest_sha
         await db.commit()
 
 

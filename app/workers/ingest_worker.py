@@ -12,7 +12,7 @@ import signal
 from datetime import datetime, timezone
 
 from app.core.db.database import AsyncSessionLocal
-from app.core.db.models import Document, Project
+from app.core.db.models import Document, Project, GitHubRepo
 from app.core.redis_client import get_redis
 from app.core.rag.ingestion import ingest_document
 from app.core.storage.r2 import download_file
@@ -21,7 +21,7 @@ from app.config import settings
 
 from app.core.cleanup import sweep_expired_instant_sessions
 
-app.core import observability as obs
+from app.core import observability as obs
 
 from app.workers.jobs import INGEST_QUEUE, GITHUB_QUEUE, CLEANUP_QUEUE
 
@@ -164,6 +164,11 @@ async def run_github_worker():
 async def process_github_job(job: dict):
     job_name = job.get("name")
     data = job.get("data", {})
+    async with AsyncSessionLocal() as db:  # a job queued before the plan changed must not run
+        repo = await db.get(GitHubRepo, data.get("repo_id"))
+    if not repo or not repo.sync_active:
+        logger.info(f"Skipping {job_name}: repository is paused or gone")
+        return
 
     if job_name == "github_initial_ingest":
         await _github_initial_ingest(data)

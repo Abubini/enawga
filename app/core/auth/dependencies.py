@@ -12,6 +12,8 @@ from app.config import PLAN_HIERARCHY
 #added to test the swager authorization
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
+from app.core.entitlements import require_api_live
+
 # oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 bearer_scheme = HTTPBearer()
 
@@ -78,6 +80,9 @@ async def get_project_from_api_key(
     project = await db.get(Project, api_key.project_id)
     if not project or project.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Project not found")
+    require_api_live(project)
+    if not owner or owner.plan == "free":
+        raise HTTPException(status_code=403, detail="This project's subscription is not active")
     return project
 
 

@@ -171,9 +171,15 @@ async def _tool_query_namespace(args: dict) -> dict:
     question = args["question"]
     session_id = args.get("session_id", "mcp-session")
 
+    from sqlalchemy import select
+    from app.core.db.database import AsyncSessionLocal
+    from app.core.db.models import Project
+    async with AsyncSessionLocal() as db:  # MCP questions count against the owner's quota too
+        owner_id = await db.scalar(select(Project.user_id).where(Project.namespace_id == namespace_id))
+
     full_response = ""
     stream, metadata = await run_query_pipeline(
-        namespace_id, question, [], trace_meta={"service": "mcp", "mcp_session": session_id}
+        namespace_id, question, [], user_id=owner_id, trace_meta={"service": "mcp", "mcp_session": session_id}
     )
     async for token in stream:
         full_response += token

@@ -94,7 +94,7 @@ async def ingest_document(
     await _update_progress(document_id, "indexing", 75)
 
     # 5. Create collection if needed and upsert
-     with obs.span("upsert_vectors", inputs={"chunks": len(chunks)}) as sp:
+    with obs.span("upsert_vectors", inputs={"chunks": len(chunks)}) as sp:
         await create_collection(namespace_id)
         await delete_document_points(namespace_id, document_id)   # re-ingesting replaces this document's old chunks
         point_ids = await upsert_chunks(namespace_id, chunks, embeddings)

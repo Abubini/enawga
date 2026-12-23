@@ -78,9 +78,30 @@ class SubscriptionResponse(BaseModel):
     activated_at: Optional[datetime]
     expires_at: Optional[datetime]
     created_at: datetime
+    billing_cycle: str
+    starts_at: Optional[datetime]
 
     class Config:
         from_attributes = True
+
+class CurrentSubscriptionResponse(SubscriptionResponse):
+    days_left: int
+    in_grace: bool
+    grace_ends_at: datetime
+    can_renew: bool
+    renewable_from: datetime
+    scheduled: Optional[SubscriptionResponse] = None
+
+class ResourceSelection(BaseModel):
+    """Project ids that should be live, per kind."""
+    github: List[str] = []
+    hosted: List[str] = []
+    api: List[str] = []
+
+class SubscribeResponse(BaseModel):
+    outcome: str
+    message: str
+    subscription: SubscriptionResponse
 
 
 # ── Projects / Documents ──────────────────────────────────────────────────────
@@ -274,7 +295,7 @@ class NotificationResponse(BaseModel):
     type: str
     title: str
     body: str
-    metadata: dict
+    metadata: dict = Field(validation_alias="notification_metadata")
     is_read: bool
     created_at: datetime
 

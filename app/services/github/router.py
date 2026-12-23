@@ -26,6 +26,8 @@ from app.core.analytics import usage_totals
 
 from app.core import observability as obs
 
+from app.core.entitlements import require_project_live
+
 router = APIRouter()
 
 
@@ -269,6 +271,7 @@ async def resync_repo(
     project = await db.get(Project, repo.project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied")
+    await require_project_live(db, user, project)
 
     github_token = decrypt_value(repo.github_token)
     connector = GitHubConnector(github_token)
@@ -310,6 +313,7 @@ async def update_repo_settings(
     project = await db.get(Project, repo.project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied")
+    await require_project_live(db, user, project)
 
     if body.poll_interval is not None:
         repo.poll_interval = body.poll_interval

@@ -12,6 +12,8 @@ from app.core.storage.r2 import delete_files
 
 from app.core.cleanup import delete_document_data
 
+from app.core.entitlements import require_project_live
+
 import json
 
 router = APIRouter()
@@ -94,6 +96,7 @@ async def delete_document(
     project = await db.get(Project, doc.project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied")
+    await require_project_live(db, user, project)
 
     # Delete from storage
     if doc.status == "processing":
@@ -116,6 +119,7 @@ async def re_ingest_document(
     project = await db.get(Project, doc.project_id)
     if not project or project.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied")
+    await require_project_live(db, user, project)
 
     if doc.status == "processing":
         raise HTTPException(status_code=409, detail="Document is already being processed")
