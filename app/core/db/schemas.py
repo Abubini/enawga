@@ -1,5 +1,5 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from typing import Optional, List
+from typing import Optional, List, Literal
 from datetime import datetime
 import re
 
@@ -86,6 +86,7 @@ class SubscriptionResponse(BaseModel):
     created_at: datetime
     billing_cycle: str
     starts_at: Optional[datetime]
+    source: str
 
     class Config:
         from_attributes = True
@@ -97,6 +98,9 @@ class CurrentSubscriptionResponse(SubscriptionResponse):
     can_renew: bool
     renewable_from: datetime
     scheduled: Optional[SubscriptionResponse] = None
+    paused_plan: Optional[str] = None
+    paused_days: int = 0
+    paused_cancelled: bool = False
 
 class ResourceSelection(BaseModel):
     """Project ids that should be live, per kind."""
@@ -307,3 +311,12 @@ class NotificationResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+class GrantPlanRequest(BaseModel):
+    plan: Literal["pro", "enterprise"]
+    months: Literal[1, 3, 6, 12]
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class RevokeGrantRequest(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)

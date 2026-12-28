@@ -74,13 +74,17 @@ async def get_subscription(
     if not sub:
         return None
     queued = await billing.get_subscription(db, user.id, "scheduled")
+    paused = await billing.get_paused(db, user.id)
     now = billing.utcnow()
     return CurrentSubscriptionResponse(
         **SubscriptionResponse.model_validate(sub).model_dump(),
         days_left=max(0, math.ceil((sub.expires_at - now) / timedelta(days=1))),
         in_grace=sub.expires_at <= now,
         grace_ends_at=billing.paid_until(sub),
-        can_renew=queued is None and now >= billing.renewable_from(sub),
+        can_renew=queued is None and paused is None and now >= billing.renewable_from(sub),
+        paused_plan=paused.plan if paused else None,
+        paused_days=math.ceil(paused.remaining_seconds / 86400) if paused else 0,
+        paused_cancelled=bool(paused and paused.cancel_at_period_end),
         renewable_from=billing.renewable_from(sub),
         scheduled=SubscriptionResponse.model_validate(queued) if queued else None,
     )
@@ -94,15 +98,23 @@ async def _locked_active(db: AsyncSession, user_id: str) -> Subscription:
         raise HTTPException(404, "No active subscription found")
     return sub
 
+async def _own_subscription(db: AsyncSession, user_id: str) -> Subscription:
+    """What the user subscribed to: the active one, or the one paused under an admin grant."""
+    sub = await _locked_active(db, user_id)
+    if sub.source == "admin":
+        sub = await billing.get_paused(db, user_id)
+        if not sub:
+            raise HTTPException(409, "A complimentary plan has nothing to cancel.")
+    return sub
 
 @router.post("/cancel")
 async def cancel_subscription(
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    sub = await _locked_active(db, user.id)
+    sub = await _own_subscription(db, user.id)
     queued = await billing.get_subscription(db, user.id, "scheduled")
-    if queued:
+    if queued and sub.status == "active":
         queued.status = "cancelled"
     if not sub.cancel_at_period_end:
         sub.cancel_at_period_end = True
@@ -110,7 +122,7 @@ async def cancel_subscription(
                        f"You keep {sub.plan.title()} until {sub.expires_at:%d %b %Y}.", subscription_id=sub.id)
     await db.flush()
     await billing.sync_user(db, await billing.lock_user(db, user.id))  # ends at once if already past expiry
-    return {"message": "Subscription will not continue after the current period."}
+    return {"message": f"Your {sub.plan.title()} plan won't continue after its paid time ends."}
 
 
 @router.post("/resume")
@@ -118,7 +130,7 @@ async def resume_subscription(
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    sub = await _locked_active(db, user.id)
+    sub = await _own_subscription(db, user.id)
     sub.cancel_at_period_end = False
     return {"message": "Your subscription has been resumed."}
 

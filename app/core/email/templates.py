@@ -57,13 +57,13 @@ def plan_activation_email_html(name: str, plan: str, expires_at: str) -> str:
     return _base(f"{plan.title()} Plan Activated", body)
 
 
-def renewal_reminder_email_html(name: str, plan: str, when: str, cancelled: bool = False) -> str:
-    if cancelled:
+def renewal_reminder_email_html(
+    name: str, plan: str, when: str, cancelled: bool = False, note: str | None = None,
+) -> str:
+    if note:
+        action = "View billing"
+    elif cancelled:
         action, note = "Resume plan", "You cancelled this plan, so your account moves to Free when it ends."
-    else:
-        action = "Renew now"
-        note = (f"If you don't renew, your account moves to the Free plan "
-                f"{settings.BILLING_GRACE_DAYS} days after the end date.")
     body = f"""
     <h2>Hi {escape(name)},</h2>
     <p>Your <strong>{plan.title()} plan</strong> ends in <strong>{when}</strong>.</p>

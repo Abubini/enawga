@@ -46,14 +46,14 @@ async def send_plan_activation_email(to: str, name: str, plan: str, expires_at: 
 
 
 async def send_renewal_reminder_email(
-    to: str, name: str, plan: str, days_until_expiry: int, cancelled: bool = False,
+    to: str, name: str, plan: str, days_until_expiry: int, cancelled: bool = False, note: str | None = None
 ) -> None:
     from app.core.email.templates import renewal_reminder_email_html
     when = "1 day" if days_until_expiry == 1 else f"{days_until_expiry} days"
     await send_email(
         to=to,
         subject=f"Your {plan.title()} plan ends in {when}",
-        html=renewal_reminder_email_html(name, plan, when, cancelled),
+        html=renewal_reminder_email_html(name, plan, when, cancelled, note),
     )
 
 async def send_code_change_notification_email(

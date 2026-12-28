@@ -15,7 +15,7 @@ from app.config import settings
 from app.core import billing
 from app.core.db.database import AsyncSessionLocal
 from app.core.db.models import User, Subscription, Project
-from app.core.entitlements import apply_limitss
+from app.core.entitlements import apply_limits
 from app.core.email.sender import send_renewal_reminder_email
 
 from app.core.account import purge_pending
@@ -59,13 +59,18 @@ async def remind(subscription_id: str) -> None:
         emailed = (sub.reminders_sent or {}).get("email", [])
         send_mail = stage not in emailed
         cancelled = sub.cancel_at_period_end
+        note = None  # wording for complimentary plans
+        if sub.source == "admin":
+            paid = await billing.get_paused(db, user.id)
+            note = (f"Your paid {paid.plan.title()} plan resumes afterwards." if paid
+                    else "Subscribe on the Billing page to keep your features.")
 
         if stage not in inapp:
             when = "1 day" if days == 1 else f"{days} days"
             action = "Resume it" if cancelled else "Renew"
             billing.notify(db, user.id, f"Your {sub.plan.title()} plan ends in {when}",
-                           f"It ends on {sub.expires_at:%d %b %Y}. {action} on the Billing page to keep your features.",
-                           subscription_id=sub.id, days_left=days)
+                           f"It ends on {sub.expires_at:%d %b %Y}. "
+                           + (note or f"{action} on the Billing page to keep your features."),)
         sub.reminders_sent = {"inapp": sorted(set(inapp) | set(due)), "email": sorted(set(emailed) | set(due))}
         await db.commit()  # claim before sending, so the e-mail can't go out twice
         to, name, plan = user.email, user.name, sub.plan
@@ -73,7 +78,7 @@ async def remind(subscription_id: str) -> None:
     if not send_mail:
         return
     try:
-        await send_renewal_reminder_email(to, name, plan, days, cancelled)
+        await send_renewal_reminder_email(to, name, plan, days, cancelled, note)
         logger.info(f"Sent {days}-day reminder for subscription {subscription_id}")
     except Exception:
         logger.exception("Reminder e-mail failed, will retry on the next run")

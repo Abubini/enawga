@@ -1,7 +1,7 @@
 """Internal admin endpoints — protected by admin secret header."""
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Header, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, text, update, or_
+from sqlalchemy import select, func, text, or_
 from datetime import datetime, timezone
 
 from app.core.db.database import get_db
@@ -10,8 +10,9 @@ from app.config import settings
 
 import secrets
 from html import escape
-from app.core import account, billing
+from app.core import account, billing, grants
 from app.core.email.sender import send_email
+from app.core.db.schemas import GrantPlanRequest, RevokeGrantRequest
 
 router = APIRouter()
 
@@ -65,8 +66,15 @@ async def list_users(
         query = query.where(or_(User.email.icontains(q, autoescape=True), User.name.icontains(q, autoescape=True)))
     page, limit = max(page, 1), min(max(limit, 1), 100)
     users = (await db.execute(query.offset((page - 1) * limit).limit(limit))).scalars().all()
-    return [
-        {
+    subs: dict[str, dict] = {}
+    for sub in (await db.execute(select(Subscription).where(
+            Subscription.user_id.in_([u.id for u in users]),
+            Subscription.status.in_(("active", "paused")), Subscription.activated_at.is_not(None)))).scalars():
+        subs.setdefault(sub.user_id, {})["grant" if sub.source == "admin" else "paid"] = sub
+
+    def row(u: User) -> dict:
+        grant, paid = subs.get(u.id, {}).get("grant"), subs.get(u.id, {}).get("paid")
+        return {
             "id": u.id,
             "email": u.email,
             "name": u.name,
@@ -75,9 +83,12 @@ async def list_users(
             "created_at": u.created_at.isoformat(),
             "suspended_at": u.suspended_at.isoformat() if u.suspended_at else None,
             "suspension_reason": u.suspension_reason,
+            "paid_plan": paid.plan if paid else None,
+            "grant_expires_at": grant.expires_at.isoformat() if grant else None,
+            "revocable": bool(grant) or (u.plan != "free" and not paid),
         }
-        for u in users
-    ]
+
+    return [row(u) for u in users]
 
 
 async def _target(db: AsyncSession, user_id: str) -> User:
@@ -122,27 +133,40 @@ async def admin_unsuspend_user(
 
 
 
-@router.post("/users/{user_id}/set-plan")
-async def admin_set_plan(
+@router.post("/users/{user_id}/grant")
+async def admin_grant_plan(
     user_id: str,
-    plan: str,
+    body: GrantPlanRequest,
+    background: BackgroundTasks,
     _=Depends(require_admin_key),
     db: AsyncSession = Depends(get_db),
 ):
-    from app.config import PLAN_HIERARCHY
-    if plan not in PLAN_HIERARCHY:
-        raise HTTPException(status_code=400, detail=f"Invalid plan: {plan}")
-    from app.core import billing
-    user = await billing.lock_user(db, user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    # The admin's choice replaces any subscription, otherwise the old one would block a new one
-    await db.execute(update(Subscription)
-                     .where(Subscription.user_id == user_id, Subscription.status.in_(("active", "scheduled")))
-                     .values(status="cancelled"))
-    await billing.apply_plan(db, user, plan)
-    return {"user_id": user_id, "plan": plan}
+    user = await _target(db, user_id)
+    grant = await grants.grant_plan(db, user, body.plan, body.months, (body.reason or "").strip() or None)
+    await db.commit()
+    note = f"<p>{escape(grant.admin_reason)}</p>" if grant.admin_reason else ""
+    background.add_task(
+        send_email, to=user.email, subject=f"You've been given the Enawga {body.plan.title()} plan",
+        html=f"<p>Enjoy the {body.plan.title()} plan free of charge until {grant.expires_at:%d %b %Y}.</p>{note}")
+    return {"plan": user.plan, "expires_at": grant.expires_at}
 
+
+@router.post("/users/{user_id}/revoke-grant")
+async def admin_revoke_grant(
+    user_id: str,
+    body: RevokeGrantRequest,
+    background: BackgroundTasks,
+    _=Depends(require_admin_key),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await _target(db, user_id)
+    plan = await grants.revoke_grant(db, user, body.reason.strip())
+    await db.commit()
+    background.add_task(
+        send_email, to=user.email, subject="Your complimentary Enawga plan has ended",
+        html=f"<p>Your complimentary plan has ended.</p><p>Reason: {escape(body.reason)}</p>"
+             f"<p>You are now on the {plan.title()} plan. Nothing was deleted.</p>")
+    return {"plan": plan}
 
 @router.delete("/users/{user_id}", status_code=202)
 async def admin_delete_user(

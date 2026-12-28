@@ -248,6 +248,10 @@ class Subscription(Base):
     billing_cycle: Mapped[str] = mapped_column(String(10), default="monthly", server_default="monthly", nullable=False)
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reminders_sent: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}", nullable=False)
+    source: Mapped[str] = mapped_column(String(10), default="user", server_default="user", nullable=False)  # user|admin
+    remaining_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)  # unused time while paused
+    admin_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    ended_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
 class Notification(Base):
