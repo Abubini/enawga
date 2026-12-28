@@ -35,8 +35,10 @@ async def get_current_user(
     token = credentials.credentials
     payload = decode_access_token(token)
     user = await db.get(User, payload["sub"])
-    if not user or user.deleted_at is not None:
+    if not user or user.purge_requested_at:
         raise HTTPException(status_code=401, detail="User not found")
+    if user.suspended_at:
+        raise HTTPException(status_code=401, detail="Your account is suspended. Contact support.")
     return user
 
 

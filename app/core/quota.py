@@ -20,6 +20,8 @@ async def ensure_quota(user_id: str | None) -> None:
         user = await db.get(User, user_id)
         if not user:
             return
+        if user.suspended_at or user.purge_requested_at:
+            raise HTTPException(403, "This assistant is unavailable.")
         used = await db.scalar(select(MonthlyUsage.total_tokens).where(
             MonthlyUsage.user_id == user_id,
             MonthlyUsage.year_month == datetime.now(timezone.utc).strftime("%Y-%m"),

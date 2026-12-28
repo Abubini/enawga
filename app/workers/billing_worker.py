@@ -18,6 +18,8 @@ from app.core.db.models import User, Subscription, Project
 from app.core.entitlements import apply_limitss
 from app.core.email.sender import send_renewal_reminder_email
 
+from app.core.account import purge_pending
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("billing_worker")
 
@@ -45,7 +47,7 @@ async def remind(subscription_id: str) -> None:
         if not sub or sub.status != "active" or sub.expires_at <= now:
             return
         user = await db.get(User, sub.user_id)
-        if not user or user.deleted_at or await billing.get_subscription(db, user.id, "scheduled"):
+        if not user or user.suspended_at or user.purge_requested_at or await billing.get_subscription(db, user.id, "scheduled"):
             return  # already renewed or changing plan: nothing to remind about
 
         days = math.ceil((sub.expires_at - now) / timedelta(days=1))
@@ -82,6 +84,7 @@ async def remind(subscription_id: str) -> None:
 
 
 async def check_renewals() -> None:
+    await purge_pending()  # finish any account deletion that failed earlier
     await apply_due_changes()
     now = billing.utcnow()
     horizon = now + timedelta(days=max(settings.BILLING_REMINDER_DAYS, default=0))

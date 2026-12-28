@@ -67,6 +67,8 @@ async def apply_plan(db: AsyncSession, user: User, plan: str) -> None:
 
 async def sync_user(db: AsyncSession, user: User) -> None:
     """Apply whatever is due: start a scheduled subscription or expire a lapsed one. Safe to call repeatedly."""
+    if user.suspended_at:
+        return  # frozen until the account is restored
     now = utcnow()
     active = await get_subscription(db, user.id)
     queued = await get_subscription(db, user.id, "scheduled")

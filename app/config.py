@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"  # development | staging | production
     LOG_LEVEL: str = ""  # empty = INFO (WARNING in production). Or DEBUG / INFO / WARNING / ERROR
     SECRET_KEY: str = DEFAULT_SECRET_KEY
+    ADMIN_API_KEY: str = ""  # admin console key; must be set in production
     FRONTEND_URL: str = "http://localhost:3000"
     PUBLIC_API_URL: str = ""  # public URL of this API, e.g. https://api.yourdomain.com (embed snippets, webhooks)
     LOCAL_API_URL: str = "http://localhost:8000"  # used for webhooks when PUBLIC_API_URL is not set (local development)

@@ -13,7 +13,6 @@ from app.core.db.schemas import InstantChatRequest
 from app.core.storage.r2 import upload_file
 from app.core.redis_client import get_redis
 from app.core.rag.query import run_query_pipeline
-from app.middleware.rate_limit import rate_limit_by_ip
 from app.workers.jobs import enqueue_ingest, enqueue_cleanup
 from app.config import PLAN_LIMITS, ALLOWED_EXTENSIONS
 
@@ -46,7 +45,7 @@ async def upload_files(
     files: list[UploadFile] = File(...),
     db: AsyncSession = Depends(get_db),
 ):
-    rate_limit_by_ip(request, "upload", **rate_limit("instant_upload"))
+    await rate_limit_by_ip(request, "upload", **rate_limit("instant_upload"))
 
     if len(files) > 1:
         raise HTTPException(status_code=400, detail="Free tier allows 1 file per session")

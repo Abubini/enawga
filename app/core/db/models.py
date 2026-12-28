@@ -37,6 +37,15 @@ class User(Base):
     monthly_usages: Mapped[list["MonthlyUsage"]] = relationship("MonthlyUsage", back_populates="user")
     notifications: Mapped[list["Notification"]] = relationship("Notification", back_populates="user")
 
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    suspension_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    purge_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @property
+    def has_password(self) -> bool:
+        return bool(self.password_hash)
+
 
 class Project(Base):
     __tablename__ = "projects"

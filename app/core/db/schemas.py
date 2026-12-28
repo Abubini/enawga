@@ -52,9 +52,15 @@ class UserResponse(BaseModel):
     plan: str
     is_verified: bool
     created_at: datetime
+    has_password: bool
 
     class Config:
         from_attributes = True
+
+class DeleteAccountRequest(BaseModel):
+    confirm_email: str
+    code: str = Field(min_length=6, max_length=6)
+    password: Optional[str] = Field(default=None, max_length=128)
 
 
 # ── Billing ───────────────────────────────────────────────────────────────────

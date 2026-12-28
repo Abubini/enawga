@@ -57,13 +57,14 @@ async def apply_limits(db: AsyncSession, user: User) -> int:
     resources = await load_resources(db, user)
     usage = await usage_by_namespace(db, resources)
     live_repos, paused = set(), 0
+    plan = "free" if user.suspended_at or user.purge_requested_at else user.plan  # blocked: all offline
 
     def priority(item: Item):
         tokens = usage.get(item.project.namespace_id, {}).get("tokens_30d", 0)
         return (not item.live, -tokens, item.project.created_at)
 
     for kind in KINDS:
-        limit, used = PLAN_LIMITS[user.plan][LIMIT_KEYS[kind]], 0
+        limit, used = PLAN_LIMITS[plan][LIMIT_KEYS[kind]], 0
         for item in sorted(resources[kind], key=priority):
             eligible = kind == "github" or item.project.type != "github" or item.project.id in live_repos
             on = eligible and used < limit
