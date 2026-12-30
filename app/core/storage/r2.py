@@ -50,10 +50,13 @@ async def delete_files(storage_paths: list[str]) -> None:
     client = get_r2_client()
 
     def _delete():
-        client.delete_objects(
-            Bucket=settings.R2_BUCKET_NAME,
-            Delete={"Objects": [{"Key": p} for p in storage_paths]},
-        )
+        for i in range(0, len(storage_paths), 1000):  # API limit per request
+            result = client.delete_objects(
+                Bucket=settings.R2_BUCKET_NAME,
+                Delete={"Objects": [{"Key": p} for p in storage_paths[i:i + 1000]]},
+            )
+            if result.get("Errors"):  # reported in the response, not raised
+                raise RuntimeError(f"File deletion failed: {result['Errors'][:3]}")
     await asyncio.to_thread(_delete)
 
 

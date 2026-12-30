@@ -10,6 +10,7 @@ from app.config import settings
 from app.core.redis_client import get_redis
 
 from app.core import observability as obs
+from app.core.http import http_client
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +54,11 @@ async def translate_text(text: str, source_lang: str, target_lang: str = "en") -
         return None   # the service failed a moment ago
 
     try:
-        async with httpx.AsyncClient(timeout=TRANSLATION_TIMEOUT) as client:
-            response = await client.post(
-                f"{settings.TRANSLATION_SERVICE_URL}/translate",
-                json={"text": text, "source_lang": source_lang, "target_lang": target_lang},
-            )
+        response = await http_client().post(
+            f"{settings.TRANSLATION_SERVICE_URL}/translate",
+            json={"text": text, "source_lang": source_lang, "target_lang": target_lang},
+            timeout=TRANSLATION_TIMEOUT,
+        )
         if response.status_code == 400:
             _unsupported.add((source_lang, target_lang))
             logger.warning(f"Translation {source_lang}->{target_lang} is not supported by the service")

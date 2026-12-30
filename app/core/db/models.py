@@ -196,6 +196,7 @@ class GitHubCommitEvent(Base):
 
 class ChatLog(Base):
     __tablename__ = "chat_logs"
+    __table_args__ = (Index("ix_chat_logs_namespace_created", "namespace_id", "created_at"),)
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=gen_uuid)
     session_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)

@@ -4,13 +4,14 @@ import logging
 from rank_bm25 import BM25Okapi
 from app.core.redis_client import get_redis
 
-import hashlib
 from collections import OrderedDict
 
 import re
 import unicodedata
 
 from app.core import observability as obs
+import asyncio
+from app.core.rag.cache import bump_namespace_version, get_namespace_version
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,8 @@ async def build_bm25_index(namespace_id: str, chunks: list[dict]) -> None:
     ]
     key = f"bm25:{namespace_id}"
     await redis.set(key, json.dumps(corpus))
+    await redis.set(f"bm25:{namespace_id}", json.dumps(corpus))
+    await bump_namespace_version(namespace_id)  # tells every API process to reload
 
 
 _BM25_CACHE: "OrderedDict[str, tuple[str, BM25Okapi, list]]" = OrderedDict()
@@ -58,12 +61,14 @@ _BM25_CACHE_MAX = 32
 
 async def _ensure_in_sync(namespace_id: str, redis) -> None:
     """The keyword index must hold exactly the chunks that are in the vector index (checked once per version)."""
-    from app.core.rag.cache import get_namespace_version
     from app.core.rag.vector_store import count_points
 
     try:
         flag = f"bm25ok:{namespace_id}:{await get_namespace_version(namespace_id)}"
         if await redis.get(flag):
+            return
+        # during a large sync the version changes constantly: check at most once a minute
+        if not await redis.set(f"bm25check:{namespace_id}", "1", nx=True, ex=60):
             return
         expected = await count_points(namespace_id)
         raw = await redis.get(f"bm25:{namespace_id}")
@@ -76,44 +81,48 @@ async def _ensure_in_sync(namespace_id: str, redis) -> None:
         logger.warning(f"Could not verify the keyword index of {namespace_id}: {e}")
 
 
-@obs.traced("bm25_search")
-async def bm25_search(namespace_id: str, query: str, lang: str = "en", top_n: int = 20) -> list[dict]:
-    """Load BM25 index from Redis (built once, reused until the stored corpus changes) and search."""
-    redis = await get_redis()
-    await _ensure_in_sync(namespace_id, redis)
-    data = await redis.get(f"bm25:{namespace_id}")
-    if not data:
-        obs.annotate(bm25_index="missing")
-        return []
+def _load(data: str | None) -> tuple:
+    corpus = json.loads(data) if data else []
+    if not corpus:
+        return None, []
+    return BM25Okapi([_tokenize(item["text"], item.get("lang", "en")) for item in corpus]), corpus
 
-    signature = hashlib.md5(data.encode("utf-8")).hexdigest()
-    cached = _BM25_CACHE.get(namespace_id)
-    if cached and cached[0] == signature:
-        _BM25_CACHE.move_to_end(namespace_id)
-        _, bm25, corpus_data = cached
-    else:
-        corpus_data = json.loads(data)
-        if not corpus_data:
-            return []
-        tokenized_corpus = [_tokenize(item["text"], item.get("lang", "en")) for item in corpus_data]
-        bm25 = BM25Okapi(tokenized_corpus)
-        _BM25_CACHE[namespace_id] = (signature, bm25, corpus_data)
-        while len(_BM25_CACHE) > _BM25_CACHE_MAX:
-            _BM25_CACHE.popitem(last=False)
 
+def _rank(bm25, corpus: list, query: str, lang: str, top_n: int) -> list[dict]:
     scores = bm25.get_scores(_tokenize(query, lang))
     ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)[:top_n]
-    results = []
-    for idx, score in ranked:
-        if score > 0:
-            item = corpus_data[idx]
-            results.append({"id": item.get("id", str(idx)), "text": item["text"], "score": float(score), "lang": item.get("lang", "en")})
-    return results
+    return [
+        {"id": corpus[i].get("id", str(i)), "text": corpus[i]["text"], "score": float(score),
+         "lang": corpus[i].get("lang", "en")}
+        for i, score in ranked if score > 0
+    ]
+
+
+@obs.traced("bm25_search")
+async def bm25_search(namespace_id: str, query: str, lang: str = "en", top_n: int = 20) -> list[dict]:
+    """The index is built once per document version and kept in memory: Redis is not re-read for every question."""
+    redis = await get_redis()
+    await _ensure_in_sync(namespace_id, redis)
+    version = await get_namespace_version(namespace_id)
+    cached = _BM25_CACHE.get(namespace_id)
+    if not cached or cached[0] != version:
+        data = await redis.get(f"bm25:{namespace_id}")
+        cached = (version, *await asyncio.to_thread(_load, data))  # CPU work off the event loop
+        _BM25_CACHE[namespace_id] = cached
+        while len(_BM25_CACHE) > _BM25_CACHE_MAX:
+            _BM25_CACHE.popitem(last=False)
+    _BM25_CACHE.move_to_end(namespace_id)
+    _, bm25, corpus = cached
+    if bm25 is None:
+        obs.annotate(bm25_index="missing")
+        return []
+    return await asyncio.to_thread(_rank, bm25, corpus, query, lang, top_n)
 
 
 async def delete_bm25_index(namespace_id: str) -> None:
     redis = await get_redis()
     await redis.delete(f"bm25:{namespace_id}")
+    await bump_namespace_version(namespace_id)
 
 async def rebuild_bm25_from_qdrant(namespace_id: str) -> None:
     """Rebuild the keyword index from everything currently indexed (used after deleting a document)."""

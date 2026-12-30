@@ -2,7 +2,7 @@
 import uuid
 import re
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
@@ -27,6 +27,7 @@ from app.core.analytics import usage_totals
 from app.core import observability as obs
 
 from app.core.entitlements import require_project_live
+from app.core.project_cleanup import purge_project
 
 router = APIRouter()
 
@@ -326,6 +327,7 @@ async def update_repo_settings(
 @router.delete("/repos/{repo_id}", status_code=204)
 async def disconnect_repo(
     repo_id: str,
+    background: BackgroundTasks,
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -347,6 +349,6 @@ async def disconnect_repo(
 
     # The knowledge source is going away, so the chatbot / API built on it go too
     await detach_publishing(db, project.id)
-    await delete_collection(project.namespace_id)
-    await delete_bm25_index(project.namespace_id)
     project.deleted_at = datetime.now(timezone.utc)
+    await db.commit()  # offline at once; the data is erased right after the response
+    background.add_task(purge_project, project.id)

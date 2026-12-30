@@ -14,7 +14,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5433:5433"
+      - "127.0.0.1:5433:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d rag_platform"]
       interval: 5s
@@ -24,11 +24,11 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
+    command: redis-server --maxmemory 1gb --maxmemory-policy volatile-lru
     volumes:
       - redis_data:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -43,7 +43,7 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
     ports:
-      - "6333:6333"
+      - "127.0.0.1:6333:6333"
     ulimits:
       nofile:
         soft: 65535
@@ -65,7 +65,7 @@ services:
       PGADMIN_DEFAULT_EMAIL: admin@local.dev
       PGADMIN_DEFAULT_PASSWORD: admin
     ports:
-      - "5050:80"
+      - "127.0.0.1:5050:80"
     depends_on:
       postgres:
         condition: service_healthy
@@ -82,7 +82,7 @@ services:
     volumes:
       - embedding_cache:/root/.cache
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     entrypoint:
       - /bin/sh
       - -c
@@ -91,6 +91,9 @@ services:
         import uvicorn
         from fastapi import FastAPI
         from sentence_transformers import SentenceTransformer
+        import threading 
+        
+        lock = threading.Lock()
 
         app = FastAPI()
 
@@ -103,9 +106,9 @@ services:
             return {"status": "ok"}
 
         @app.post("/embed")
-        async def embed(body: dict):
-            texts = body.get("texts", [])
-            vecs = model.encode(texts, normalize_embeddings=True).tolist()
+        def embed(body: dict):
+            with lock:
+                vecs = model.encode(body.get("texts", []), normalize_embeddings=True).tolist()
             return {"embeddings": vecs}
 
         uvicorn.run(app, host="0.0.0.0", port=8001)
@@ -125,7 +128,7 @@ services:
     volumes:
       - reranker_cache:/root/.cache
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"
     entrypoint:
       - /bin/sh
       - -c
@@ -134,6 +137,9 @@ services:
         import uvicorn
         from fastapi import FastAPI
         from sentence_transformers import CrossEncoder
+        import threading 
+        
+        lock = threading.Lock()
 
         app = FastAPI()
 
@@ -146,9 +152,9 @@ services:
             return {"status": "ok"}
 
         @app.post("/rerank")
-        async def rerank(body: dict):
-            pairs = body.get("pairs", [])
-            scores = model.predict(pairs).tolist()
+        def rerank(body: dict):
+            with lock:
+                scores = model.predict(body.get("pairs", []), batch_size=16).tolist()
             return {"scores": scores}
 
         if __name__ == "__main__":
@@ -170,7 +176,7 @@ services:
       - translation_cache:/root/.cache
       - ./services/translation_server.py:/app/translation_server.py:ro
     ports:
-      - "8003:8003"
+      - "127.0.0.1:8003:8003"
     environment:
       - HF_TOKEN=${HF_TOKEN}
     entrypoint:
@@ -220,7 +226,7 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
-    command: sh -c "echo 'Running database migrations...' && alembic upgrade head && echo 'Starting API server...' && gunicorn app.main:app -w 2 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000 --timeout 120 --access-logfile - --error-logfile -"
+    command: sh -c "echo 'Running database migrations...' && alembic upgrade head && echo 'Starting API server...' && gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000 --timeout 120 --access-logfile - --error-logfile -"
 
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]

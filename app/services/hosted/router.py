@@ -3,7 +3,7 @@ import uuid
 import re
 import secrets
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, delete as sql_delete
@@ -34,6 +34,7 @@ from app.core.rag.sse import sse_response
 from app.core.github_source import get_owned_github_repo, github_source_info
 
 from app.core.entitlements import require_bot_live, require_project_live
+from app.core.project_cleanup import purge_project
 
 from app.config import settings, PLAN_LIMITS, rate_limit, ALLOWED_EXTENSIONS
 BOT_TOKEN_EXPIRE_HOURS = settings.BOT_TOKEN_EXPIRE_HOURS
@@ -360,6 +361,7 @@ async def public_bot_chat(
             raise HTTPException(status_code=401, detail="Bot password required")
 
     history = [{"role": m.role, "content": m.content} for m in body.history]
+    await db.commit()  # give the DB connection back before the long answer starts
     stream, metadata = await run_query_pipeline(
         project.namespace_id, body.message, history,
         session_id=body.session_id, user_id=project.user_id,   # usage is billed to the bot's owner
@@ -420,6 +422,7 @@ async def get_bot_analytics(
 @router.delete("/{bot_id}", status_code=204)
 async def delete_bot(
     bot_id: str,
+    background: BackgroundTasks,
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -431,5 +434,6 @@ async def delete_bot(
         # The knowledge belongs to the GitHub project: only remove the chatbot on top of it
         await db.execute(sql_delete(HostedBot).where(HostedBot.project_id == project.id))
         return
-    await delete_collection(project.namespace_id)
     project.deleted_at = datetime.now(timezone.utc)
+    await db.commit()  # offline at once; the data is erased right after the response
+    background.add_task(purge_project, project.id)

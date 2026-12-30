@@ -69,7 +69,7 @@ def translate_sync(text: str, src: str, tgt: str) -> str:
                     **inputs,
                     forced_bos_token_id=tokenizer.convert_tokens_to_ids(tgt),
                     max_new_tokens=min(256, int(inputs["input_ids"].shape[1] * 1.6) + 16),
-                    num_beams=4,
+                    num_beams=int(os.getenv("TRANSLATION_BEAMS", "1")),
                 )
             out.extend(tokenizer.batch_decode(generated, skip_special_tokens=True))
     return " ".join(out)

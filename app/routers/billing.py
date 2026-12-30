@@ -158,9 +158,9 @@ async def get_billing_history(
     )
     return result.scalars().all()
 
-async def _resources_payload(db: AsyncSession, user: User) -> dict:
+async def _resources_payload(db: AsyncSession, user: User, with_usage: bool = True) -> dict:
     resources = await load_resources(db, user)
-    usage = await usage_by_namespace(db, resources)
+    usage = await usage_by_namespace(db, resources) if with_usage else {}
     limits = {k: PLAN_LIMITS[user.plan][LIMIT_KEYS[k]] for k in KINDS}
     return {
         "plan": user.plan,
@@ -178,16 +178,20 @@ async def _resources_payload(db: AsyncSession, user: User) -> dict:
 
 
 @router.get("/resources")
-async def get_resources(user: User = Depends(get_current_active_user), db: AsyncSession = Depends(get_db)):
-    locked = await billing.lock_user(db, user.id)
-    await billing.sync_user(db, locked)
-    data = await _resources_payload(db, locked)
+async def get_resources(
+    usage: bool = False,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Called on every dashboard page, so it is read-only and cheap unless something needs fixing."""
+    data = await _resources_payload(db, user, with_usage=usage)
     # Everything fits again (e.g. after deleting some): switch it all back on
-    if not data["over_limit"] and any(not i["live"] for items in data["items"].values() for i in items):
+    if not data["over_limit"] and user.plan != "free" \
+            and any(not i["live"] for items in data["items"].values() for i in items):
+        locked = await billing.lock_user(db, user.id)
         await apply_limits(db, locked)
-        data = await _resources_payload(db, locked)
+        data = await _resources_payload(db, locked, with_usage=usage)
     return data
-
 
 @router.put("/resources")
 async def choose_resources(

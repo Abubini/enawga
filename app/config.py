@@ -55,13 +55,17 @@ class Settings(BaseSettings):
 
     # ── LLM (Groq) ─────────────────────────────────────────────────────────────
     GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
-    GROQ_FAST_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_FAST_MODEL: str = "openai/gpt-oss-20b"
     LLM_ANSWER_TEMPERATURE: float = 0.3
     LLM_SMALLTALK_TEMPERATURE: float = 0.8
-    LLM_SMALLTALK_MAX_TOKENS: int = 200
-    LLM_REWRITE_MAX_TOKENS: int = 200
+    LLM_SMALLTALK_MAX_TOKENS: int = 600
+    LLM_REWRITE_MAX_TOKENS: int = 600
     LLM_REWRITE_TIMEOUT_SECONDS: float = 5
+
+    LLM_ANSWER_MAX_TOKENS: int = 1500
+    LLM_TIMEOUT_SECONDS: float = 30
+  
 
     # ── RAG pipeline tuning ────────────────────────────────────────────────────
     RAG_CHUNK_SIZE: int = 512  # tokens
@@ -76,18 +80,21 @@ class Settings(BaseSettings):
     RAG_RRF_K: int = 60  # reciprocal-rank-fusion constant
     RAG_LANG_SHARE_MIN: float = 0.15  # a language counts as a document language at this share of the chunks
     RAG_MAX_TRANSLATIONS: int = 2  # never translate a question into more than this many languages
-    RERANK_MAX_CANDIDATES: int = 24
+    RERANK_MAX_CANDIDATES: int = 12
     RERANK_BLEND: float = 0.3
     CONFIDENCE_THRESHOLD: float = 0.35  # same-language, well-supported languages
     WEAK_CONFIDENCE_THRESHOLD: float = 0.2  # cross-language or lower-resource pairs
     MAX_MESSAGE_CHARS: int = 2000
-    HISTORY_MAX_MESSAGES: int = 16
+    HISTORY_MAX_MESSAGES: int = 8
     HISTORY_MAX_CHARS: int = 1200
     ANSWER_CACHE_TTL_SECONDS: int = 6 * 3600
     NAMESPACE_PROFILE_TTL_SECONDS: int = 3600
     TRANSLATION_TIMEOUT_SECONDS: float = 15.0
     TRANSLATION_CACHE_TTL_SECONDS: int = 7 * 24 * 3600
     TRANSLATION_BREAKER_SECONDS: int = 30
+    RERANK_TIMEOUT_SECONDS: float = 10
+    EMBED_QUERY_TIMEOUT_SECONDS: float = 10
+    INGEST_CONCURRENCY: int = 2
 
     # ── File storage (Cloudflare R2) ───────────────────────────────────────────
     R2_ENDPOINT_URL: str = ""

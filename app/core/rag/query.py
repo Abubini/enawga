@@ -193,6 +193,8 @@ async def run_query_pipeline(
         if isinstance(exc, Exception):
             logger.error(f"Chat turn failed (langsmith trace {trace.id}): {exc}")
         trace.finish(error=exc)
+        if isinstance(exc, Exception) and not isinstance(exc, HTTPException):
+            raise HTTPException(503, "The assistant is busy right now. Please try again in a moment.") from exc
         raise
 
 

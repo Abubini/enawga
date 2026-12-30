@@ -12,7 +12,17 @@ from app.core.rag.markers import NO_ANSWER_MARKER
 
 from app.core.rag.langs import language_name
 
-client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+import logging
+
+logger = logging.getLogger(__name__)
+client = AsyncGroq(api_key=settings.GROQ_API_KEY, timeout=settings.LLM_TIMEOUT_SECONDS, max_retries=1)
+
+
+def _options(model: str, max_tokens: int) -> dict:
+    options = {"model": model, "max_completion_tokens": max_tokens}
+    if "gpt-oss" in model:  # think briefly (faster, fewer tokens) and don't send the reasoning back
+        options["extra_body"] = {"reasoning_effort": "low", "include_reasoning": False}
+    return options
 
 DEFAULT_NAME = "an AI assistant"
 
@@ -71,9 +81,8 @@ async def _stream(
     error = None
     interrupted = False
     try:
-        kwargs = {"model": model, "messages": messages, "stream": True, "temperature": temperature}
-        if max_tokens:
-            kwargs["max_tokens"] = max_tokens
+        kwargs = {"messages": messages, "stream": True, "temperature": temperature,
+                  **_options(model, max_tokens or settings.LLM_ANSWER_MAX_TOKENS)}
         stream = await client.chat.completions.create(**kwargs)
         async for chunk in stream:
             got = _extract_usage(chunk)
@@ -96,6 +105,8 @@ async def _stream(
     finally:
         reported_tokens = reported.get("total_tokens")
         spent = reported_tokens or _estimate_tokens(*[m["content"] for m in messages], "".join(produced))
+        if error and not produced:
+            spent = 0  # never bill the bot's owner for a call that failed
         if usage is not None:
             usage["tokens"] = usage.get("tokens", 0) + spent
         run.meta(
@@ -174,10 +185,19 @@ async def stream_answer(
     }]
     messages.extend(chat_history)
     messages.append({"role": "user", "content": user_message})
-    async for token in _stream(
-        messages, model=settings.GROQ_MODEL, usage=usage, temperature=settings.LLM_ANSWER_TEMPERATURE, trace=trace, name="generate_answer"
-    ):
-        yield token
+    # If the main model is rate limited or down, answer with the fast one instead of failing
+    for model in (settings.GROQ_MODEL, settings.GROQ_FAST_MODEL):
+        started = False
+        try:
+            async for token in _stream(messages, model=model, usage=usage, trace=trace, name="generate_answer",
+                                       temperature=settings.LLM_ANSWER_TEMPERATURE):
+                started = True
+                yield token
+            return
+        except Exception as exc:
+            if started or model == settings.GROQ_FAST_MODEL:
+                raise
+            logger.warning(f"{model} failed ({type(exc).__name__}); using {settings.GROQ_FAST_MODEL}")
 
 
 # ── Social messages: no document search, just a warm human reply ──────────────
@@ -255,9 +275,8 @@ async def rewrite_query_checked(
     ) as sp:
         try:
             response = await client.chat.completions.create(
-                model=settings.GROQ_FAST_MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=settings.LLM_REWRITE_MAX_TOKENS,
+                **_options(settings.GROQ_FAST_MODEL, settings.LLM_REWRITE_MAX_TOKENS),
                 timeout=settings.LLM_REWRITE_TIMEOUT_SECONDS,
             )
             resp_usage = getattr(response, "usage", None)
@@ -286,7 +305,6 @@ async def suggest_affected_doc(changed_files: list[str], indexed_docs: list[str]
     """Use fast Groq model to suggest which doc file likely needs updating."""
     try:
         response = await client.chat.completions.create(
-            model=settings.GROQ_FAST_MODEL,
             messages=[{
                 "role": "user",
                 "content": (
@@ -295,7 +313,7 @@ async def suggest_affected_doc(changed_files: list[str], indexed_docs: list[str]
                     "Which indexed doc is most likely affected? Return only the filename."
                 ),
             }],
-            max_tokens=100,
+            **_options(settings.GROQ_FAST_MODEL, 600),
         )
         return response.choices[0].message.content.strip()
     except Exception:

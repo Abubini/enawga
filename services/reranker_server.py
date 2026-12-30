@@ -5,6 +5,9 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.concurrency import run_in_threadpool
 from sentence_transformers import CrossEncoder
+import threading 
+
+lock = threading.Lock()
 
 # bge-reranker-v2-m3 understands 100+ languages. The previous model (mxbai-rerank-large-v1) is English-only: it cannot
 # read Amharic / Tigrinya / Oromo and scored those passages at random, pushing the right passage out of the results.
@@ -20,11 +23,9 @@ def health():
 
 
 @app.post("/rerank")
-async def rerank(body: dict):
-    pairs = body.get("pairs") or []
-    if not pairs:
-        return {"scores": []}
-    scores = await run_in_threadpool(lambda: model.predict(pairs, batch_size=16).tolist())   # keep the server responsive
+def rerank(body: dict):
+    with lock:
+        scores = model.predict(body.get("pairs", []), batch_size=16).tolist()
     return {"scores": scores}
 
 

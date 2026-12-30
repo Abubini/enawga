@@ -6,7 +6,7 @@ from collections import Counter
 
 from app.core.rag.bm25 import bm25_search
 from app.core.rag.cache import get_namespace_version
-from app.core.rag.embedder import embed_query
+from app.core.rag.embedder import embed_query, embed_texts
 from app.core.rag.language import detect_language
 from app.core.rag.translator import translate_text
 from app.core.rag.vector_store import sample_chunk_texts, search_vectors
@@ -50,9 +50,9 @@ def reciprocal_rank_fusion(dense_results, sparse_results, k: int = settings.RAG_
 
 
 @obs.traced("hybrid_retrieve")
-async def hybrid_retrieve(namespace_id, query, lang="en", top_k: int = settings.RAG_RETRIEVAL_TOP_K):
+async def hybrid_retrieve(namespace_id, query, lang="en", top_k: int = settings.RAG_RETRIEVAL_TOP_K, query_vector=None):
     """Vector search + keyword search for ONE phrasing of the question."""
-    query_vector = await embed_query(query)
+    query_vector = query_vector or await embed_query(query)
     dense, sparse = await asyncio.gather(
         search_vectors(namespace_id, query_vector, top_k=top_k),
         bm25_search(namespace_id, query, lang=lang, top_n=top_k),
@@ -127,8 +127,10 @@ async def cross_lingual_retrieve(
         translations_requested=len(jobs), translations_received=len(variants) - 1,
     )
 
+    vectors = await embed_texts(list(variants.values()), interactive=True)  # one call for all phrasings
     results = await asyncio.gather(
-        *(hybrid_retrieve(namespace_id, text, lang=key.split("#")[0], top_k=top_k) for key, text in variants.items()),
+        *(hybrid_retrieve(namespace_id, text, lang=key.split("#")[0], top_k=top_k, query_vector=vector)
+          for (key, text), vector in zip(variants.items(), vectors)),
         return_exceptions=True,
     )
     obs.annotate(branch_errors=[f"{type(r).__name__}: {str(r)[:200]}" for r in results if isinstance(r, Exception)])

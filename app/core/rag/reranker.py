@@ -1,12 +1,12 @@
 """Cross-encoder reranker client (multilingual BAAI/bge-reranker-v2-m3, self-hosted)."""
 import logging
 
-import httpx
 
 from app.config import settings
 from app.core.rag.language import detect_language
 
 from app.core import observability as obs
+from app.core.http import http_client
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +78,11 @@ async def rerank(
     obs.annotate(candidates=len(chunks), pairs_scored=len(pairs))
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(f"{settings.RERANKER_SERVICE_URL}/rerank", json={"pairs": pairs})
-            response.raise_for_status()
-            raw_scores = response.json()["scores"]
+        response = await http_client().post(
+            f"{settings.RERANKER_SERVICE_URL}/rerank", json={"pairs": pairs},
+            timeout=settings.RERANK_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        raw_scores = response.json()["scores"]
     except Exception as e:
         logger.error(f"Reranker service failed: {e}. Using the vector/keyword ranking.")
         obs.annotate(reranker_fallback=True, reranker_error=f"{type(e).__name__}: {str(e)[:200]}")

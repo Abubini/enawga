@@ -25,6 +25,11 @@ from app.core import observability as obs
 
 from app.workers.jobs import INGEST_QUEUE, GITHUB_QUEUE, CLEANUP_QUEUE
 
+from app.core.project_cleanup import namespace_lock, sweep_deleted_projects
+from app.core.rag.bm25 import rebuild_bm25_from_qdrant
+
+MAX_JOB_ATTEMPTS = 3
+
 SWEEP_INTERVAL_SECONDS = settings.INSTANT_SWEEP_INTERVAL_SECONDS
 
 logging.basicConfig(level=logging.INFO)
@@ -128,46 +133,58 @@ async def process_ingest_job(job_data: dict):
                 await db2.commit()
 
 
-async def run_ingest_worker():
+async def consume(queue: str, handler) -> None:
+    """
+    A job stays in the "active" list until it finishes, so a crash or restart doesn't lose it.
+    Only one job per project runs at a time.
+    """
     redis = await get_redis()
-    logger.info("Ingest worker started. Polling queue...")
-
+    waiting, active = f"bull:{queue}:wait", f"bull:{queue}:active"
     while running:
         try:
-            job_raw = await redis.blpop(f"bull:{INGEST_QUEUE}:wait", timeout=POLL_INTERVAL)
-            if job_raw:
-                _, job_json = job_raw
-                job = json.loads(job_json)
-                await process_ingest_job(job.get("data", {}))
+            raw = await redis.blmove(waiting, active, POLL_INTERVAL, "LEFT", "RIGHT")
+            if not raw:
+                continue
+            job = json.loads(raw)
+            if await redis.hincrby("jobs:attempts", job["id"], 1) <= MAX_JOB_ATTEMPTS:
+                async with namespace_lock(redis, job["data"]["namespace_id"]):
+                    await handler(job)
+            else:
+                logger.error(f"Giving up on {queue} job {job['id']} after {MAX_JOB_ATTEMPTS} attempts")
+            await redis.lrem(active, 1, raw)
+            await redis.hdel("jobs:attempts", job["id"])
         except Exception as e:
-            logger.error(f"Worker loop error: {e}", exc_info=True)
+            logger.error(f"{queue} worker error: {e}", exc_info=True)
             await asyncio.sleep(2)
 
 
-async def run_github_worker():
-    """GitHub ingest worker for the github queue."""
+async def recover_interrupted_jobs() -> None:
+    """Run once at start-up (run a single ingest-worker container)."""
     redis = await get_redis()
-    logger.info("GitHub ingest worker started.")
+    async for key in redis.scan_iter(match="lock:ns:*"):
+        await redis.delete(key)
+    for queue in (INGEST_QUEUE, GITHUB_QUEUE):
+        while await redis.lmove(f"bull:{queue}:active", f"bull:{queue}:wait", "RIGHT", "LEFT"):
+            logger.warning(f"Re-queued an interrupted {queue} job")
 
-    while running:
-        try:
-            job_raw = await redis.blpop(f"bull:{GITHUB_QUEUE}:wait", timeout=POLL_INTERVAL)
-            if job_raw:
-                _, job_json = job_raw
-                job = json.loads(job_json)
-                await process_github_job(job)
-        except Exception as e:
-            logger.error(f"GitHub worker loop error: {e}", exc_info=True)
-            await asyncio.sleep(2)
 
+async def _project_is_gone(project_id: str) -> bool:
+    async with AsyncSessionLocal() as db:
+        project = await db.get(Project, project_id)
+        return bool(project and project.deleted_at)
+
+
+async def process_upload_job(job: dict):
+    data = job.get("data", {})
+    if not await _project_is_gone(data["project_id"]):
+        await process_ingest_job(data)
 
 async def process_github_job(job: dict):
     job_name = job.get("name")
     data = job.get("data", {})
     async with AsyncSessionLocal() as db:  # a job queued before the plan changed must not run
         repo = await db.get(GitHubRepo, data.get("repo_id"))
-    if not repo or not repo.sync_active:
-        logger.info(f"Skipping {job_name}: repository is paused or gone")
+    if not repo or not repo.sync_active or await _project_is_gone(repo.project_id):
         return
 
     if job_name == "github_initial_ingest":
@@ -181,10 +198,8 @@ async def _remove_github_file(namespace_id: str, repo_id: str, file_path: str) -
     from sqlalchemy import delete
     from app.core.db.models import GitHubDocFile
     from app.core.rag.vector_store import delete_points_by_source
-    from app.core.rag.bm25 import rebuild_bm25_from_qdrant
 
     await delete_points_by_source(namespace_id, file_path)
-    await rebuild_bm25_from_qdrant(namespace_id)
     async with AsyncSessionLocal() as db:
         await db.execute(delete(GitHubDocFile).where(GitHubDocFile.repo_id == repo_id, GitHubDocFile.file_path == file_path))
         await db.commit()
@@ -205,7 +220,6 @@ async def _sync_github_file(
     from app.core.db.models import GitHubDocFile
     from app.core.rag.ingestion import ingest_document
     from app.core.rag.vector_store import delete_stale_points
-    from app.core.rag.bm25 import rebuild_bm25_from_qdrant
 
     async with AsyncSessionLocal() as db:
         row = await db.scalar(select(GitHubDocFile).where(
@@ -239,7 +253,6 @@ async def _sync_github_file(
         project_id=project_id,
     )
     await delete_stale_points(namespace_id, file_path, keep_document_id=document_id)
-    await rebuild_bm25_from_qdrant(namespace_id)
 
     async with AsyncSessionLocal() as db:
         existing = await db.scalar(select(GitHubDocFile).where(
@@ -293,6 +306,8 @@ async def _github_initial_ingest(data: dict):
         except Exception as e:
             stats["failed"] += 1
             logger.error(f"Failed to index {file_path}: {e}")
+    if stats["indexed"] or stats["removed"]:
+        await rebuild_bm25_from_qdrant(namespace_id)
 
     logger.info(f"GitHub sync {owner}/{repo_name}: {stats}")
 
@@ -319,6 +334,7 @@ async def _github_incremental_ingest(data: dict):
             )
         except Exception as e:
             logger.error(f"Incremental ingest failed for {file_path}: {e}")
+    await rebuild_bm25_from_qdrant(data["namespace_id"])
 
 
 async def run_cleanup_worker():
@@ -363,6 +379,7 @@ async def run_instant_sweeper():
     await asyncio.sleep(30)  # let the rest of the stack finish starting
     while running:
         try:
+            await sweep_deleted_projects()  # retry any erase that did not finish
             purged = await sweep_expired_instant_sessions()
             if purged:
                 logger.info(f"Instant cleanup: purged {purged} expired session(s)")
@@ -385,9 +402,10 @@ if __name__ == "__main__":
 
     async def main():
         try:
+            await recover_interrupted_jobs()
             await asyncio.gather(
-                run_ingest_worker(),
-                run_github_worker(),
+                *(consume(INGEST_QUEUE, process_upload_job) for _ in range(settings.INGEST_CONCURRENCY)),
+                *(consume(GITHUB_QUEUE, process_github_job) for _ in range(settings.INGEST_CONCURRENCY)),
                 run_cleanup_worker(),
                 run_instant_sweeper(),
             )

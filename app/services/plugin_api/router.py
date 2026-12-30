@@ -8,7 +8,7 @@ import secrets
 import json
 
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse, PlainTextResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -42,6 +42,7 @@ from sqlalchemy import delete as sql_delete
 from app.core import observability as obs
 
 from app.core.entitlements import require_api_live, require_project_live
+from app.core.project_cleanup import purge_project
 
 MAX_FILES_PER_REQUEST = settings.MAX_FILES_PER_REQUEST
 
@@ -510,6 +511,7 @@ async def get_embed_script(
 @router.delete("/projects/{project_id}", status_code=204)
 async def delete_project(
     project_id: str,
+    background: BackgroundTasks,
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -520,8 +522,9 @@ async def delete_project(
         # The knowledge belongs to the GitHub project: only switch the API off (remove its keys)
         await detach_api_keys(db, project.id)
         return
-    await delete_collection(project.namespace_id)
     project.deleted_at = datetime.now(timezone.utc)
+    await db.commit()  # offline at once; the data is erased right after the response
+    background.add_task(purge_project, project.id)
 
 
 # ── Developer chat endpoint (/v1/chat/{projectId}) ─────────────────────────────
@@ -637,6 +640,7 @@ async def developer_chat(
     await check_rate_limit(f"ratelimit:api:{project_id}", limit=project_limit, window_seconds=60, what="requests")
 
     history = [{"role": m.role, "content": m.content} for m in body.history]
+    await db.commit()  # give the DB connection back before the long answer starts
     stream, metadata = await run_query_pipeline(
         project.namespace_id, body.message, history,
         session_id=body.session_id, user_id=project.user_id,

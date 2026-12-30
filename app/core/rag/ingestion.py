@@ -10,6 +10,7 @@ from app.core.rag.embedder import embed_texts
 from app.core.rag.vector_store import create_collection, upsert_chunks, delete_document_points
 from app.core.rag.bm25 import build_bm25_index, rebuild_bm25_from_qdrant
 from app.core.redis_client import get_redis
+import asyncio
 
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ async def ingest_document(
 
     # 1. Parse
     with obs.span("parse", inputs={"filename": filename, "mime_type": mime_type, "bytes": len(file_bytes)}) as sp:
-        sections = parse_document(file_bytes, filename, mime_type)
+        sections = await asyncio.to_thread(parse_document, file_bytes, filename, mime_type)
         sp.output(sections=len(sections), chars=sum(len(s.get("text") or "") for s in sections))
         if not sections:
             sp.meta(warning="no_text_extracted")   # e.g. a scanned PDF: ingestion would 'succeed' with 0 chunks
@@ -56,7 +57,7 @@ async def ingest_document(
 
     # 2. Chunk
     with obs.span("chunk", inputs={"sections": len(sections)}) as sp:
-        chunks = chunk_sections(sections, document_id)
+        chunks = await asyncio.to_thread(chunk_sections, sections, document_id)
         sizes = [len(c["text"]) for c in chunks]
         sp.output(
             chunks=len(chunks),
